@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import os
+import time
 from dataclasses import dataclass
 
 import anthropic
@@ -30,6 +31,7 @@ from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.runnables import Runnable
 
 from app.config import get_settings
+from app.core import metrics, tracing
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
@@ -90,6 +92,16 @@ class TokenUsage:
 
 
 @dataclass(frozen=True)
+class CacheWeights:
+    """What a cached input token costs, in uncached input tokens. Used for the token budget, so
+    every provider and purpose is counted the same way; money cost uses the real prices."""
+
+    read: float = 1.0
+    write_5m: float = 1.0
+    write_1h: float = 1.0
+
+
+@dataclass(frozen=True)
 class Supports:
     effort: bool = False
     strict_tools: bool = False
@@ -136,6 +148,7 @@ def describe(e: BaseException) -> str:
 class ProviderProfile:
     name: str
     supports: Supports
+    cache_weights = CacheWeights()
 
     def available(self) -> bool:
         raise NotImplementedError
@@ -207,6 +220,7 @@ _ANTHROPIC_FINISH = {"tool_use": TOOLS, "refusal": REFUSED, "pause_turn": PAUSED
 
 class AnthropicProfile(ProviderProfile):
     name = "anthropic"
+    cache_weights = CacheWeights(read=0.1, write_5m=1.25, write_1h=2.0)
     supports = Supports(
         effort=True,
         strict_tools=True,
@@ -313,6 +327,7 @@ class OpenAIProfile(ProviderProfile):
     """OpenAI Chat Completions. Prompt caching is automatic; refusals come back as `refusal`."""
 
     name = "openai"
+    cache_weights = CacheWeights(read=0.1)  # automatic caching: no write surcharge
     supports = Supports(effort=True, strict_tools=True, pdf_input=True, structured_output=True)
 
     def available(self) -> bool:
@@ -340,6 +355,7 @@ class DeepSeekProfile(ProviderProfile):
     is automatic. No PDF input, and JSON-schema output isn't offered."""
 
     name = "deepseek"
+    cache_weights = CacheWeights(read=0.1)
     supports = Supports()
 
     def available(self) -> bool:
@@ -380,6 +396,7 @@ class GeminiProfile(ProviderProfile):
     blocks count as refusals."""
 
     name = "gemini"
+    cache_weights = CacheWeights(read=0.25)  # implicit caching discount
     supports = Supports(effort=True, pdf_input=True, structured_output=True)
 
     def available(self) -> bool:
@@ -409,6 +426,16 @@ PROFILES: dict[str, ProviderProfile] = {
     p.name: p for p in (AnthropicProfile(), OpenAIProfile(), DeepSeekProfile(), GeminiProfile())
 }
 KNOWN_PROVIDERS = set(PROFILES)
+
+
+def billed_tokens(provider: str, usage: TokenUsage, *, batch: bool = False, cache_ttl: str = "5m") -> int:
+    """Tokens counted against the token budget: output plus input weighted the way the provider
+    bills cache reads and writes, halved for batch jobs."""
+    p = PROFILES.get(provider)
+    w = p.cache_weights if p else CacheWeights()
+    write = w.write_1h if cache_ttl == "1h" else w.write_5m
+    total = usage.input + usage.output + usage.cache_read * w.read + usage.cache_write * write
+    return round(total * (0.5 if batch else 1.0))
 
 
 def available_providers() -> list[str]:
@@ -466,6 +493,38 @@ class Reply:
         return text_of(self.message)
 
 
+def _model_span(ref: ModelRef, max_tokens: int, messages: list):
+    """A span per model call, with the GenAI semantic-convention attributes."""
+    attrs = {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.provider.name": ref.provider,
+        "gen_ai.request.model": ref.model,
+        "gen_ai.request.max_tokens": max_tokens,
+    }
+    if tracing.capture_content():
+        attrs["gen_ai.input.messages"] = tracing.content(
+            [{"role": getattr(m, "type", "user"), "content": getattr(m, "content", m)} for m in messages]
+        )
+    return tracing.span(f"chat {ref.model}", attrs)
+
+
+def _end_model_span(current, usage: TokenUsage, finish: str, message) -> None:
+    current.set_attributes(
+        {
+            # The convention's input count includes cached tokens.
+            "gen_ai.usage.input_tokens": usage.input + usage.cache_read + usage.cache_write,
+            "gen_ai.usage.output_tokens": usage.output,
+            "gen_ai.usage.cache_read.input_tokens": usage.cache_read,
+            "gen_ai.usage.cache_creation.input_tokens": usage.cache_write,
+            "gen_ai.response.finish_reasons": [finish],
+        }
+    )
+    if tracing.capture_content() and isinstance(message, AIMessage):
+        current.set_attribute(
+            "gen_ai.output.messages", tracing.content([{"role": "assistant", "content": message.content}])
+        )
+
+
 async def complete(
     ref: ModelRef,
     messages: list,
@@ -487,9 +546,14 @@ async def complete(
         thinking=thinking,
     )
     runnable = p.bind_tools(chat, tools or [])
-    message = await runnable.ainvoke(messages, **p.call_options(cache=cache))
-    finish = p.finish(message)
-    return Reply(message, finish, p.usage(message), p.refusal(message) if finish == REFUSED else None)
+    with _model_span(ref, max_tokens, messages) as current:
+        started = time.perf_counter()
+        message = await runnable.ainvoke(messages, **p.call_options(cache=cache))
+        metrics.model_call(ref.provider, ref.model, time.perf_counter() - started)
+        finish = p.finish(message)
+        reply = Reply(message, finish, p.usage(message), p.refusal(message) if finish == REFUSED else None)
+        _end_model_span(current, reply.usage, finish, message)
+    return reply
 
 
 async def structured(
@@ -500,8 +564,12 @@ async def structured(
     if not p.supports.structured_output:
         raise ValueError(f"{ref.provider} models can't return structured output here")
     chat = p.chat_model(ref.model, max_tokens=max_tokens, effort=effort if p.supports.effort else None)
-    out = await chat.with_structured_output(schema, method="json_schema", include_raw=True).ainvoke(messages)
-    usage = p.usage(out["raw"])
+    with _model_span(ref, max_tokens, messages) as current:
+        started = time.perf_counter()
+        out = await chat.with_structured_output(schema, method="json_schema", include_raw=True).ainvoke(messages)
+        metrics.model_call(ref.provider, ref.model, time.perf_counter() - started)
+        usage = p.usage(out["raw"])
+        _end_model_span(current, usage, p.finish(out["raw"]), out["raw"])
     if out.get("parsing_error") is not None or not isinstance(out.get("parsed"), dict):
         raise ValueError(f"The model didn't return the expected JSON: {out.get('parsing_error')}")
     return out["parsed"], usage

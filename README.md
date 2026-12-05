@@ -111,8 +111,8 @@ boundaries, and the last sentences of a chunk are repeated at the start of the n
 results and the AI tool return the section and pages with each excerpt.
 
 Scanned PDF pages (images with almost no text) are sent to Claude one page at a time and come back
-as Markdown. This uses the workspace's monthly AI token budget (it shows in `GET /api/ai/usage`).
-With the budget spent, scanned pages are skipped and `error` says so. The text is cached on the
+as Markdown. This counts against the workspace's monthly AI limits (it shows in `GET /api/ai/usage`).
+With a limit reached, scanned pages are skipped and `error` says so. The text is cached on the
 document, so reprocessing doesn't pay again. Settings: `KNOWLEDGE_OCR_ENABLED` (true),
 `KNOWLEDGE_OCR_MAX_PAGES` (20), `KNOWLEDGE_OCR_MODEL` (defaults to `AI_MODEL`), `KNOWLEDGE_OCR_EFFORT`
 (low).
@@ -208,8 +208,8 @@ dose" can be found by "rabies vaccine price" (`app/features/knowledge/context.py
 - The document is sent as a prompt-cached system block. The first chunk goes alone to write the
   cache; the rest run `KNOWLEDGE_CONTEXT_CONCURRENCY` (4) at a time and read it. Documents longer
   than `KNOWLEDGE_CONTEXT_DOCUMENT_CHARS` (200 000) are cut for this step.
-- It uses the workspace's monthly AI token budget (purpose `knowledge_context`, cache reads
-  counted at a tenth, as billed). Over budget, chunks are indexed without context and `error`
+- It counts against the workspace's monthly AI limits (purpose `knowledge_context`, cache reads
+  and writes weighted as billed, batches at half). With a limit reached, chunks are indexed without context and `error`
   says so.
 - Contexts are stored with the chunks and reused on reindex while the chunk and the model are
   unchanged. Turning the option on or off queues every document for re-indexing.
@@ -223,9 +223,9 @@ dose" can be found by "rabies vaccine price" (`app/features/knowledge/context.py
 
 ### AI usage beyond Claude
 
-`GET /api/ai/usage` also returns `provider_usage`: this month's Voyage embedding and rerank tokens
-and requests, per purpose and model (document indexing, search queries, reranking). They are shown
-on the AI page and don't count against the Claude token budget.
+`GET /api/ai/usage` also returns `provider_usage`: this month's Voyage embedding and rerank tokens,
+requests and cost, per purpose and model (document indexing, search queries, reranking). They are
+shown on the AI page and don't count against the AI limits.
 
 ### Automatic re-indexing
 
@@ -254,8 +254,8 @@ retrieval log):
   unanswerable ones, and `score` (their average).
 - `mode: "answer"`: the customer AI also answers each question (knowledge tool only, nothing saved
   or sent), and Claude (`KNOWLEDGE_EVAL_JUDGE_MODEL`, default `AI_MODEL`) grades it against the
-  expected facts with a JSON-schema result. Reports `answer_pass_rate` and `fact_recall`. Uses the AI
-  token budget (409 when it is spent), at most 50 questions.
+  expected facts with a JSON-schema result. Reports `answer_pass_rate` and `fact_recall`. Counts against
+  the AI limits (409 once one is reached), at most 50 questions.
 
 `tests/test_knowledge_quality.py` runs a small EN/AZ dataset through the same endpoint on every
 test run.
@@ -301,8 +301,8 @@ app hides pages and buttons the member can't use. The API checks every call eith
    or JSON) adds knowledge. Pass `visibility: customer_safe` for documents the AI may use with
    customers; the default is `internal` (staff only). It answers 202 and indexes in the
    background; `GET /api/knowledge/documents` shows the status.
-4. `PATCH /api/ai/settings` sets the business prompt, assistant name, model, effort and monthly
-   token limit. `GET /api/ai/usage` shows this month's token use.
+4. `PATCH /api/ai/settings` sets the business prompt, assistant name, provider, model, effort and
+   the monthly token and USD limits. `GET /api/ai/usage` shows this month's tokens, cost and breakdown.
 5. `POST /api/widgets` returns a `widget_key`. Open the demo page with it and chat.
 6. Staff inbox: `GET /api/conversations`, `GET /api/conversations/stream` (SSE),
    `POST /api/conversations/{id}/messages` (reply or internal note), and `PATCH` with
@@ -324,6 +324,9 @@ app/
     tenancy.py            automatic workspace isolation (see below)
     deps.py               auth + workspace resolution, role checks
     ratelimit.py          sliding-window limits for public endpoints
+    observability.py      request / workspace / run IDs on log lines, X-Request-Id, JSON logs
+    tracing.py            OpenTelemetry spans (off unless OTEL_EXPORTER_OTLP_ENDPOINT is set)
+    metrics.py            Prometheus /metrics (off unless METRICS_ENABLED)
     events.py             in-process pub/sub for SSE
     storage.py            uploaded files (local folder; S3/R2 later behind the same interface)
   features/
@@ -343,8 +346,9 @@ app/
     auth/                 register, login
     conversations/        conversations, messages, staff inbox
     ai/                   llm.py (model layer, one profile per provider), graph.py (agent loop
-                          as a LangGraph graph), checkpoints.py (paused runs), tools, settings,
-                          usage + budgets, run log, refund approvals
+                          as a LangGraph graph), checkpoints.py (paused runs), pricing.py (USD
+                          costs), worker.py (approval expiry, run retention), tools, settings,
+                          usage + limits, run log, refund approvals
     knowledge/            ingestion queue + worker, stored files, parsing, structured chunking,
                           AZ/TR keyword terms, scanned pages via Claude, embeddings, hybrid search,
                           reranking, passage shaping, retrieval log, contextual
@@ -383,8 +387,8 @@ deliberate cross-workspace lookup (resolving a public widget key) opts out with
 
 - Rate limits: new sessions per IP per hour, and messages per IP and per session per minute
   (`WIDGET_*` settings). Over the limit returns 429 with `Retry-After`.
-- Monthly AI token budget per workspace (`AI_DEFAULT_MONTHLY_TOKEN_LIMIT`, overridable per
-  workspace). Over budget, the AI stops replying and posts an internal note asking staff to reply.
+- Monthly AI limits per workspace, in tokens and/or USD (see "AI usage, cost and limits"). Once one
+  is reached, the AI stops replying and posts an internal note naming that limit.
 - Each widget session creates a new contact. The email a visitor types is saved but marked
   unverified, and it is never used to attach them to an existing customer. Staff can merge
   contacts. Linking returning visitors automatically needs email verification first (not ported yet).
@@ -397,7 +401,7 @@ deliberate cross-workspace lookup (resolving a public widget key) opts out with
 When a customer message arrives, a background task runs `agent.respond`:
 
 - It skips the reply if AI is disabled for the workspace, muted for the conversation, the
-  latest customer message already has a reply, or the monthly token budget is spent.
+  latest customer message already has a reply, or a monthly AI limit is reached.
   A per-conversation lock stops double replies.
 - It holds no database connection while the model is generating: it reads what it needs in one
   short session, each tool opens its own, and the result is saved in another. If staff take over
@@ -409,7 +413,8 @@ When a customer message arrives, a background task runs `agent.respond`:
   the pre-tool hooks apply to every call. With Claude it uses strict tool schemas, `effort`,
   prompt caching and server-side refusal fallback; other providers get what they support (below).
 - It saves the reply, pushes it over SSE to the widget and the inbox, and records an `AiRun`
-  with provider, model, tokens, tool calls and errors (`GET /api/ai/conversations/{id}/runs`).
+  with provider, model, tokens, cost, duration, timed steps, tool calls and errors
+  (`GET /api/ai/conversations/{id}/runs`).
 - If the model refuses, the conversation goes to a human instead of leaving the customer with no
   reply.
 
@@ -427,7 +432,7 @@ Set `OPENAI_API_KEY`, `DEEPSEEK_API_KEY` and/or `GOOGLE_API_KEY` in `.env`. `AI_
 `anthropic`) is the server default. A workspace picks its own with `PATCH /api/ai/settings
 {"provider": "openai", "model": "..."}` (a model is required for a non-default provider; 422 when
 the provider isn't available here). `GET /api/ai/settings` lists the available `providers`; the AI
-page has a picker. The token budget counts tokens the same way for every provider.
+page has a picker. The token limit weights cached tokens the way each provider bills them (below).
 
 | | Claude | OpenAI | DeepSeek | Gemini |
 |---|---|---|---|---|
@@ -452,8 +457,9 @@ A refund above `AI_REFUND_AUTO_LIMIT` waits for a team member instead of going t
 2. `POST /api/ai/runs/{run_id}/approval {"approve": true, "note": "..."}` (needs `refunds.approve`)
    resumes the run: an approved refund is filed, and the AI tells the customer either way. A second
    decision gets 409; another workspace's run 404.
-3. After `AI_APPROVAL_TTL_HOURS` (48) the approval expires: the next decision attempt gets 409 and
-   the conversation goes to a human. Expiry is checked when someone decides, not by a sweep.
+3. After `AI_APPROVAL_TTL_HOURS` (48) the approval expires: the maintenance worker (every
+   `AI_MAINTENANCE_INTERVAL_SECONDS`, 900) hands the conversation to a human and closes the card. A
+   decision attempt after that, or before the worker gets to it, gets 409 and does the same.
 
 The paused state is saved in two tenant-owned tables (`app/features/ai/checkpoints.py`) and deleted
 once the run finishes. A resumed run continues from where it paused, so it doesn't see customer
@@ -477,7 +483,7 @@ team member to edit and send. In the staff app: "✨ Draft with AI" above the re
   The response lists the documents used with their visibility, and the staff app warns when a
   staff-only one was used.
 - Nothing is posted. The run is recorded with purpose `draft` and `acting_user_id`, and counts
-  against the monthly token limit (409 when it is spent).
+  against the monthly limits (409 naming the limit once one is reached).
 - Customer replies are unchanged: no team member is behind them, so they get the customer tools
   only.
 
@@ -513,6 +519,61 @@ page, "AI tools".
   the check is refused.
 - Verification, failed checks, refund requests and handoffs are stored as internal notes with
   `meta.event`, so staff see them in the inbox and they carry over between replies.
+
+## AI usage, cost and limits
+
+Every AI call is stored as an `AiRun`: reply, draft, scanned-page reading, contextual retrieval or
+quality check.
+
+- **Tokens.** Raw counts (input, output, cache reads, cache writes) plus `billed_tokens`: output plus
+  input weighted the way the provider bills cache reads and writes (Claude: reads 0.1×, writes 1.25×,
+  or 2× for the 1-hour cache; OpenAI and DeepSeek: reads 0.1×; Gemini: reads 0.25×), halved for
+  batches. The token limit counts `billed_tokens` (migration 0015 set old runs to input + output).
+- **Cost.** `AI_MODEL_PRICES` is JSON in `.env`, USD per million tokens per `provider:model`:
+  `{"anthropic:claude-opus-5-5": {"input": 5, "output": 25}, "voyage:voyage-4": {"input": 0.06}}`.
+  `cache_read` and `cache_write` prices are optional (the cache weights apply to the input price).
+  No prices are built in. A model without a price has no cost and is listed in `unpriced_models`.
+- **Limits.** Each workspace has a monthly token limit (`AI_DEFAULT_MONTHLY_TOKEN_LIMIT`) and can set
+  a USD limit (`monthly_cost_limit_usd`, default `AI_DEFAULT_MONTHLY_COST_LIMIT_USD`, none). Whichever
+  is reached first stops replies, drafts, scanned pages, contexts and quality checks. A USD limit
+  needs a price for the workspace's model (422 otherwise).
+- **`GET /api/ai/usage`** returns the totals, `limited_by`, `near_limit` (80% of a limit), and this
+  month `by_purpose`, `by_model` and `daily`. The AI page shows them with a chart and a banner.
+- **Timing.** Each run stores `duration_ms`, `model_calls`, `finish` (the last finish reason) and
+  `steps`: every model call (time, finish, tokens), tool (time, ok, error category) and approval
+  wait. The inbox run log shows them. After `AI_RUN_DETAIL_DAYS` (90) the maintenance worker clears
+  steps and tool details; totals stay.
+
+### Logs
+
+Every log line carries the request, workspace and run it belongs to (`app/core/observability.py`).
+Responses carry `X-Request-Id` (the caller's, or a new one). `LOG_FORMAT=json` writes one JSON object
+per line for a log collector; `text` (default) appends the IDs. `LOG_LEVEL` sets the level. Logs hold
+IDs and error types, never message text.
+
+### Tracing (OpenTelemetry)
+
+Off by default. To turn it on:
+
+```powershell
+uv sync --group observability
+```
+
+Then set `OTEL_EXPORTER_OTLP_ENDPOINT` (OTLP over HTTP, for example `http://localhost:4318` for a
+local Jaeger, or a self-hosted Langfuse's OTLP endpoint) and optionally `OTEL_SERVICE_NAME`.
+Requests, SQL and outgoing HTTP are traced, plus a span per agent run (`invoke_agent`), model call
+(GenAI conventions: provider, model, tokens including cache, finish reason), tool call, knowledge
+search and ingestion job, each with `tenant.id` and `ai.run_id`.
+
+Prompts, replies and tool arguments stay out of traces unless `OTEL_CAPTURE_CONTENT=true`. That sends
+customer conversations to the tracing backend, so only point it at one you run yourself.
+
+### Metrics (Prometheus)
+
+`METRICS_ENABLED=true` (with the observability group installed) serves `GET /metrics`. Set
+`METRICS_TOKEN` and scrape with `Authorization: Bearer <token>`. It has runs, tokens by kind, cost,
+run and model-call durations, tool calls by outcome, knowledge search time, and waiting ingestion
+jobs and refund approvals. No metric has a workspace label.
 
 ## Differences from the .NET app
 

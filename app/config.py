@@ -7,6 +7,14 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_parse_none_str="none")
 
     app_name: str = "ShahAgent"
+    # Logs: text (default) or json (one object per line), with request, workspace and run IDs.
+    log_format: str = "text"
+    log_level: str = "INFO"
+    # OpenTelemetry (app/core/tracing.py): traces go to this OTLP/HTTP endpoint when it is set and
+    # the observability group is installed. Content capture sends prompts and replies there too.
+    otel_exporter_otlp_endpoint: str | None = None
+    otel_service_name: str = "shahagent-py"
+    otel_capture_content: bool = False
     # PostgreSQL with the pgvector extension (docker compose up -d db starts one locally).
     database_url: str = "postgresql+asyncpg://shahagent:shahagent@localhost:5432/shahagent"
     # Apply Alembic migrations on startup. Turn off when a deploy step runs `alembic upgrade head`.
@@ -39,10 +47,27 @@ class Settings(BaseSettings):
     ai_refund_approvals: bool = True
     # A refund approval not decided within this many hours goes to a human instead.
     ai_approval_ttl_hours: int = 48
+    # Maintenance worker (app/features/ai/worker.py): expires overdue refund approvals and clears
+    # the step and tool details of runs older than AI_RUN_DETAIL_DAYS (totals are kept).
+    ai_maintenance_worker_enabled: bool = True
+    ai_maintenance_interval_seconds: float = 900
+    ai_run_detail_days: int = 90
+    # Prometheus metrics on GET /metrics (needs the observability group). With METRICS_TOKEN set,
+    # scrapers must send "Authorization: Bearer <token>".
+    metrics_enabled: bool = False
+    metrics_token: str | None = None
     # Failed identity checks allowed per conversation before the AI hands off to a human.
     ai_max_verification_attempts: int = 3
-    # Per-workspace monthly cap (input + output tokens) when the workspace sets none. "none" in .env = no cap.
+    # Per-workspace monthly cap in billed tokens (output + input weighted for caching, see
+    # llm.billed_tokens) when the workspace sets none. "none" in .env = no cap.
     ai_default_monthly_token_limit: int | None = 5_000_000
+    # Per-workspace monthly cap in USD when the workspace sets none (default: no money cap).
+    # Whichever limit is reached first stops the AI.
+    ai_default_monthly_cost_limit_usd: float | None = None
+    # USD per million tokens, keyed "provider:model" (JSON in .env), e.g.
+    # {"anthropic:claude-opus-5-5": {"input": 5, "output": 25}, "voyage:voyage-4": {"input": 0.06}}.
+    # cache_read / cache_write prices are optional. Models without a price have no cost.
+    ai_model_prices: dict[str, dict[str, float]] = {}
 
     # Public widget abuse limits
     widget_sessions_per_ip_per_hour: int = 20

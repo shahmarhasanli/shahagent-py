@@ -1,13 +1,17 @@
 """PATCH /ai/settings: business prompt, assistant name, provider and model, effort, monthly token
-limit (ai.manage). A provider or model this server can't use answers 422."""
+and USD limits (ai.manage). A provider or model this server can't use answers 422, and so does a
+USD limit while the workspace's model has no price (the limit couldn't be enforced)."""
+
+from decimal import Decimal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.deps import DB
+from app.features.ai import llm, pricing
 from app.features.ai.dependencies import AiManagerCtx
 from app.features.ai.schemas import AiSettingsOut
-from app.features.ai.service import ModelChoiceError, get_ai_settings, model_choice
+from app.features.ai.service import ModelChoiceError, cost_limit_of, get_ai_settings, model_choice, workspace_model
 
 router = APIRouter()
 
@@ -20,6 +24,7 @@ class AiSettingsIn(BaseModel):
     model: str | None = Field(default=None, max_length=100)  # null: the server's default
     effort: str | None = Field(default=None, pattern="^(low|medium|high|xhigh|max)$")
     monthly_token_limit: int | None = Field(default=None, ge=0)
+    monthly_cost_limit_usd: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
 
 
 @router.patch("/settings", response_model=AiSettingsOut)
@@ -33,6 +38,11 @@ async def update_settings(body: AiSettingsIn, ctx: AiManagerCtx, db: DB):
             raise HTTPException(422, str(e)) from e
     for key, value in changes.items():
         setattr(settings, key, value)
+    if cost_limit_of(settings) is not None:
+        ref = llm.ModelRef.parse(workspace_model(settings))
+        if not pricing.is_priced(ref.provider, ref.model):
+            await db.rollback()
+            raise HTTPException(422, f"Set a price for {ref} in AI_MODEL_PRICES before using a USD limit")
     await db.commit()
     await db.refresh(settings)
     return settings

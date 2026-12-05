@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.config import get_settings
+from app.core import tracing
 from app.core.storage import get_storage, storage_key
 from app.core.tenancy import SKIP_TENANT_FILTER, TenantScopeError, session_tenant, tenant_session
 from app.db import SessionLocal, new_id, utcnow
@@ -350,7 +351,11 @@ async def process_job(job: ClaimedJob) -> None:
     s = get_settings()
     final_attempt = job.attempts >= s.knowledge_ingestion_max_attempts
     try:
-        await _index_document(job.tenant_id, job.document_id, allow_missing_embeddings=final_attempt)
+        with tracing.span(
+            "knowledge.ingest",
+            {"tenant.id": job.tenant_id, "knowledge.document_id": job.document_id, "knowledge.attempt": job.attempts},
+        ):
+            await _index_document(job.tenant_id, job.document_id, allow_missing_embeddings=final_attempt)
     except DeferredIngestion as e:
         await _defer(job, e.delay)
     except PermanentIngestionError as e:

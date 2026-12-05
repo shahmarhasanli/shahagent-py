@@ -19,6 +19,8 @@ from sqlalchemy import ForeignKey, event
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, ORMExecuteState, Session, mapped_column, with_loader_criteria
 
+from app.core import observability
+
 SKIP_TENANT_FILTER = "skip_tenant_filter"
 _TENANT_KEY = "tenant_id"
 
@@ -36,6 +38,7 @@ def set_session_tenant(session: AsyncSession | Session, tenant_id: str) -> None:
     if current is not None and current != tenant_id:
         raise TenantScopeError("Session is already bound to a different workspace")
     session.info[_TENANT_KEY] = tenant_id
+    observability.tenant_id.set(tenant_id)  # on log lines from here on
 
 
 def session_tenant(session: AsyncSession | Session) -> str | None:

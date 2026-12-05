@@ -11,6 +11,7 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["JWT_SECRET"] = "test-secret-test-secret-test-secret"
 os.environ["VOYAGE_API_KEY"] = ""  # no real embeddings calls; tests install a fake embedder
 os.environ["KNOWLEDGE_WORKER_ENABLED"] = "false"  # tests run ingestion jobs with the `ingest` fixture
+os.environ["AI_MAINTENANCE_WORKER_ENABLED"] = "false"  # tests call ai.worker.worker.run_once()
 os.environ["STORAGE_DIR"] = tempfile.mkdtemp(prefix="shahagent-test-storage-")
 
 import httpx  # noqa: E402
@@ -152,7 +153,7 @@ def tool_block(id_, name, input_):
     return {"type": "tool_use", "id": id_, "name": name, "input": input_}
 
 
-def response(content, stop_reason="end_turn", stop_details=None, cache_read=0):
+def response(content, stop_reason="end_turn", stop_details=None, cache_read=0, cache_write=0):
     from anthropic.types.beta import BetaMessage
 
     return BetaMessage.model_validate(
@@ -165,7 +166,12 @@ def response(content, stop_reason="end_turn", stop_details=None, cache_read=0):
             "stop_reason": stop_reason,
             "stop_sequence": None,
             "stop_details": stop_details,
-            "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": cache_read},
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_input_tokens": cache_read,
+                "cache_creation_input_tokens": cache_write,
+            },
         }
     )
 

@@ -176,6 +176,9 @@ def _ai_runs(conv_id: str, replier: bool) -> None:
                     t("input_tokens"): r["input_tokens"],
                     t("output_tokens"): r["output_tokens"],
                     t("cache_read_tokens"): r["cache_read_tokens"],
+                    t("cache_write_tokens"): r.get("cache_write_tokens", 0),
+                    t("duration"): f"{(r.get('duration_ms') or 0) / 1000:.1f} s",
+                    t("model_calls"): r.get("model_calls", 0),
                     t("tool_calls"): ", ".join(
                         f"{c.get('tool', '?')}{'' if c.get('ok') else ' ✗'}" for c in r["tool_calls"]
                     ),
@@ -186,6 +189,30 @@ def _ai_runs(conv_id: str, replier: bool) -> None:
             hide_index=True,
             use_container_width=True,
         )
+        timed = [r for r in runs if r.get("steps")]
+        if timed:
+            run = timed[0]
+            st.caption(t("run_steps", time=fmt_time(run["created_at"])))
+            st.dataframe([_step_row(step) for step in run["steps"]], hide_index=True, use_container_width=True)
+
+
+def _step_row(step: dict) -> dict:
+    if step["kind"] == "model":
+        detail = step.get("finish") or step.get("error") or ""
+        tokens = f"{step.get('input', 0)} / {step.get('output', 0)}"
+    elif step["kind"] == "tool":
+        detail = step.get("name", "") + ("" if step.get("ok") else f" ✗ {step.get('error_category') or ''}")
+        tokens = ""
+    else:  # approval
+        detail = t(f"step_{step.get('decision', 'approval')}")
+        tokens = ""
+    waited = f"{step['waited_s']} s" if "waited_s" in step else f"{step.get('ms', 0)} ms"
+    return {
+        t("step"): t(f"step_kind_{step['kind']}"),
+        t("step_detail"): detail,
+        t("step_time"): waited,
+        t("step_tokens"): tokens,
+    }
 
 
 def render() -> None:

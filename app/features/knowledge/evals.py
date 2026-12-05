@@ -15,8 +15,10 @@ should have no answer, and search should come back empty (or the AI should say i
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 
 from langchain_core.messages import HumanMessage
 from sqlalchemy import or_, select
@@ -24,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.tenancy import session_tenant
-from app.features.ai import llm
+from app.features.ai import llm, pricing
 from app.features.ai import service as ai
 from app.features.ai.models import RunPurpose
 from app.features.knowledge import rerank, service
@@ -174,26 +176,38 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
         raise EvalBudgetExceeded
     s = get_settings()
     gate = asyncio.Semaphore(max(1, s.knowledge_eval_concurrency))
-    totals = {"input": 0, "output": 0}
+    judge = llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model)
+    totals = llm.TokenUsage()
+    # Answers and grading may use different providers and models, so each part is weighted and
+    # priced as its own; the cost is None once any part has no price.
+    billed = calls = 0
+    cost: Decimal | None = Decimal(0)
+    started = time.perf_counter()
 
     async def one(case: Case) -> Graded:
+        nonlocal billed, totals, cost, calls
         async with gate:
             answer, run = await ai.answer_for_eval(tenant_id, case.question)
-            totals["input"] += run.input_tokens
-            totals["output"] += run.output_tokens
+            totals += llm.TokenUsage(run.input_tokens, run.output_tokens, run.cache_read_tokens, run.cache_write_tokens)
+            billed += run.billed_tokens
+            calls += run.model_calls
+            unused = run.billed_tokens == 0 and run.cost_usd is None
+            cost = _plus(cost, Decimal(0) if unused else run.cost_usd)
             if run.status != "completed":
                 return Graded(answer=answer or None, passed=False, note=run.error or run.status)
             if not case.expected_facts and case.expected_document_id:
                 return Graded(answer=answer)  # nothing to grade against
             try:
-                verdict, tokens_in, tokens_out = await _judge(case, answer)
+                verdict, usage = await _judge(case, answer)
             except Exception as e:
                 if not (llm.is_model_error(e) or isinstance(e, ValueError)):
                     raise
                 log.warning("Grading eval case %s failed", case.id, exc_info=True)
                 return Graded(answer=answer, note=f"Not graded: {type(e).__name__}")
-            totals["input"] += tokens_in
-            totals["output"] += tokens_out
+            totals += usage
+            billed += llm.billed_tokens(judge.provider, usage)
+            calls += 1
+            cost = _plus(cost, pricing.cost_usd(judge.provider, judge.model, usage))
             if case.expected_document_id is None:  # should say it doesn't know
                 passed = verdict["declines"]
             else:
@@ -203,19 +217,26 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
     try:
         return list(await asyncio.gather(*(one(c) for c in cases[:MAX_ANSWER_CASES])))
     finally:
-        if totals["input"] or totals["output"]:
+        if billed or totals.input or totals.output:
             await ai.record_usage(
                 tenant_id,
                 purpose=RunPurpose.KNOWLEDGE_EVAL,
-                provider=llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model).provider,
-                model=llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model).model,
-                input_tokens=totals["input"],
-                output_tokens=totals["output"],
+                provider=judge.provider,
+                model=judge.model,
+                usage=totals,
+                billed=billed,
+                cost=cost,
+                duration_ms=round((time.perf_counter() - started) * 1000),
+                model_calls=calls,
                 details=[{"cases": min(len(cases), MAX_ANSWER_CASES)}],
             )
 
 
-async def _judge(case: Case, answer: str) -> tuple[dict, int, int]:
+def _plus(total: Decimal | None, part: Decimal | None) -> Decimal | None:
+    return None if total is None or part is None else total + part
+
+
+async def _judge(case: Case, answer: str) -> tuple[dict, llm.TokenUsage]:
     s = get_settings()
     facts = case.expected_facts or ["(none: the knowledge base has no answer to this question)"]
     prompt = JUDGE_PROMPT.format(
@@ -228,7 +249,7 @@ async def _judge(case: Case, answer: str) -> tuple[dict, int, int]:
         max_tokens=4000,
         effort=s.knowledge_eval_judge_effort,
     )
-    return verdict, usage.input, usage.output
+    return verdict, usage
 
 
 # ---------- tuning ----------

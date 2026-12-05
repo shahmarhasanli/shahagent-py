@@ -17,6 +17,7 @@ that member (their tools and the knowledge they may read), and posts nothing.
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +26,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from sqlalchemy import update
 
 from app.config import get_settings
+from app.core import metrics, observability
 from app.core.events import broker
 from app.core.tenancy import tenant_session
 from app.db import new_id
@@ -32,7 +34,7 @@ from app.features.ai import llm
 from app.features.ai.checkpoints import TenantCheckpointer
 from app.features.ai.graph import AgentRun, resume_agent, run_agent
 from app.features.ai.models import AiRun, RunPurpose
-from app.features.ai.service import get_ai_settings, monthly_usage, workspace_model
+from app.features.ai.service import add_usage, get_ai_settings, monthly_usage, workspace_model
 from app.features.ai.tools import (
     EVENT_REFUND_APPROVAL,
     EVENT_REFUND_DECIDED,
@@ -95,7 +97,8 @@ helpful person types in a chat window: no markdown headings or tables.
 
 
 class DraftBudgetExceeded(Exception):
-    pass
+    def __init__(self, limit: str = "monthly AI token limit"):
+        super().__init__(f"The {limit} is used up")
 
 
 class NothingToDraft(Exception):
@@ -191,6 +194,11 @@ def _new_run(tenant_id: str, conversation_id: str | None, model: str, status: st
         input_tokens=0,
         output_tokens=0,
         cache_read_tokens=0,
+        cache_write_tokens=0,
+        billed_tokens=0,
+        duration_ms=0,
+        model_calls=0,
+        steps=[],
         tool_calls=[],
     )
 
@@ -231,13 +239,14 @@ async def _prepare(tenant_id: str, conversation_id: str) -> Prepared | None:
         model = workspace_model(ai)
         usage = await monthly_usage(db, ai)
         if usage.exceeded:
-            db.add(_new_run(tenant_id, conversation_id, model, "budget_exceeded", "Monthly AI token limit reached"))
+            limit = usage.describe_limit()
+            db.add(_new_run(tenant_id, conversation_id, model, "budget_exceeded", f"{limit.capitalize()} reached"))
             await db.commit()
             await add_message(
                 db,
                 conversation,
                 sender_type=SenderType.system,
-                body="AI did not reply: this workspace has used its monthly AI token limit. Please reply manually.",
+                body=f"AI did not reply: this workspace has reached its {limit}. Please reply manually.",
                 is_internal=True,
             )
             return None
@@ -316,8 +325,9 @@ async def draft_reply(
         if conversation is None:
             raise NothingToDraft("Conversation not found")
         ai = await get_ai_settings(db, tenant_id)
-        if (await monthly_usage(db, ai)).exceeded:
-            raise DraftBudgetExceeded
+        usage = await monthly_usage(db, ai)
+        if usage.exceeded:
+            raise DraftBudgetExceeded(usage.describe_limit())
         transcript = _transcript(await recent_messages(db, conversation_id, s.ai_history_messages))
         instruction = (instruction or "").strip()
         if not transcript and not instruction:
@@ -391,7 +401,9 @@ async def _run_model(
     checkpointer = TenantCheckpointer(tenant_id) if approvals else None
     thread_id = f"run:{run.id}"
     reply_text = ""
+    started = time.perf_counter()
     try:
+        observability.run_id.set(run.id)  # on log lines of this run (and of the tasks it starts)
         system = llm.profile(ref.provider).system_message(p.system)
         out = await run_agent(
             agent_run, [system, *to_messages(p.messages)], checkpointer=checkpointer, thread_id=thread_id
@@ -401,17 +413,27 @@ async def _run_model(
         _failed(run, e, conversation_id)
     if checkpointer is not None and run.status != APPROVAL_STATUS:
         await checkpointer.adelete_thread(thread_id)  # only paused runs keep their state
-    usage = agent_run.usage
-    run.input_tokens, run.output_tokens, run.cache_read_tokens = usage.input, usage.output, usage.cache_read
+    add_usage(run, agent_run.usage)
+    add_timing(run, agent_run, started)
     run.tool_calls = ctx.log
+    metrics.run_finished(run.purpose, run.provider, run.model, run.status, run.duration_ms / 1000)
     return run, reply_text, ctx
+
+
+def add_timing(run: AiRun, agent_run: AgentRun, started: float) -> None:
+    """Add this part of a run (the whole run, or a resumed part) to its duration and steps."""
+    run.duration_ms = (run.duration_ms or 0) + round((time.perf_counter() - started) * 1000)
+    run.model_calls = (run.model_calls or 0) + sum(1 for step in agent_run.steps if step["kind"] == "model")
+    run.finish = agent_run.finish or run.finish
+    run.steps = [*(run.steps or []), *agent_run.steps]
 
 
 def _finish(run: AiRun, out: dict, ctx: ToolContext) -> str:
     """Copy a finished or paused graph result onto the run; returns the reply text."""
     if out.get("__interrupt__"):
         run.status, run.error = APPROVAL_STATUS, None
-        ctx.pending_approval = out.get("approval")
+        approval = out.get("approval") or {}
+        ctx.pending_approval = {k: v for k, v in approval.items() if k != "requested_at"} or None
     else:
         run.status, run.error = out["status"], out.get("error")
     return out.get("reply", "")
@@ -476,6 +498,74 @@ async def _save(tenant_id: str, conversation_id: str, run: AiRun, reply_text: st
 # ---------- staff decisions on paused runs ----------
 
 
+def _resume_context(tenant_id: str, conversation_id: str, contact_id: str | None, run: AiRun) -> ToolContext:
+    return ToolContext(
+        tenant_id=tenant_id,
+        conversation_id=conversation_id,
+        contact_id=contact_id,
+        log=list(run.tool_calls or []),
+        allowed=frozenset(t.name for t in tools_for(None, None, frozenset())),
+        approvals=True,
+    )
+
+
+async def _expire(
+    tenant_id: str, run_id: str, conversation_id: str, ctx: ToolContext, *, by_user_id: str | None
+) -> None:
+    """A claimed approval that waited too long: hand the conversation to a human, drop the saved
+    state and close the inbox card."""
+    s = get_settings()
+    await execute_tool(
+        ctx, "handoff_to_human", {"reason": f"A refund waited more than {s.ai_approval_ttl_hours} hours for approval."}
+    )
+    await TenantCheckpointer(tenant_id).adelete_thread(f"run:{run_id}")
+    async with tenant_session(tenant_id) as db:
+        run = await db.get(AiRun, run_id)
+        run.status, run.error, run.tool_calls = "approval_expired", "Approval not decided in time", ctx.log
+        await db.commit()
+        await add_message(
+            db,
+            await get_conversation(db, conversation_id),
+            sender_type=SenderType.system,
+            body=f"Refund approval expired after {s.ai_approval_ttl_hours} hours; a team member takes over.",
+            is_internal=True,
+            meta={"event": EVENT_REFUND_DECIDED, "run_id": run_id, "approved": None, "by": by_user_id},
+        )
+
+
+async def expire_approval(tenant_id: str, run_id: str) -> bool:
+    """Expire one overdue approval (the maintenance worker). Uses the same claim as a decision, so
+    a decision or another worker process racing it can't act twice. Returns whether it expired."""
+    cutoff = datetime.now(UTC) - timedelta(hours=get_settings().ai_approval_ttl_hours)
+    async with tenant_session(tenant_id) as db:
+        run = await db.get(AiRun, run_id)
+        if run is None or run.conversation_id is None:
+            return False
+        conversation_id = run.conversation_id
+    async with _locks[conversation_id]:
+        async with tenant_session(tenant_id) as db:
+            claimed = await db.execute(
+                update(AiRun)
+                .where(AiRun.id == run_id, AiRun.status == APPROVAL_STATUS, AiRun.created_at < cutoff)
+                .values(status="resuming")
+            )
+            await db.commit()
+            if claimed.rowcount == 0:
+                return False
+            run = await db.get(AiRun, run_id)
+            conversation = await get_conversation(db, conversation_id)
+            contact_id = conversation.contact_id if conversation else None
+        observability.run_id.set(run_id)
+        await _expire(
+            tenant_id,
+            run_id,
+            conversation_id,
+            _resume_context(tenant_id, conversation_id, contact_id, run),
+            by_user_id=None,
+        )
+        return True
+
+
 async def decide_refund(
     tenant_id: str, run_id: str, *, approve: bool, note: str | None, by_user_id: str, by_name: str
 ) -> tuple[AiRun, Message | None]:
@@ -505,35 +595,11 @@ async def decide_refund(
             expired = run.created_at < datetime.now(UTC) - timedelta(hours=s.ai_approval_ttl_hours)
             contact_id = conversation.contact_id if conversation else None
 
-        ctx = ToolContext(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            contact_id=contact_id,
-            log=list(run.tool_calls or []),
-            allowed=frozenset(t.name for t in tools_for(None, None, frozenset())),
-            approvals=True,
-        )
+        ctx = _resume_context(tenant_id, conversation_id, contact_id, run)
         checkpointer = TenantCheckpointer(tenant_id)
         thread_id = f"run:{run_id}"
         if expired:
-            await execute_tool(
-                ctx,
-                "handoff_to_human",
-                {"reason": f"A refund waited more than {s.ai_approval_ttl_hours} hours for approval."},
-            )
-            await checkpointer.adelete_thread(thread_id)
-            async with tenant_session(tenant_id) as db:
-                run = await db.get(AiRun, run_id)
-                run.status, run.error, run.tool_calls = "approval_expired", "Approval not decided in time", ctx.log
-                await db.commit()
-                await add_message(
-                    db,
-                    await get_conversation(db, conversation_id),
-                    sender_type=SenderType.system,
-                    body=f"Refund approval expired after {s.ai_approval_ttl_hours} hours; a team member takes over.",
-                    is_internal=True,
-                    meta={"event": EVENT_REFUND_DECIDED, "run_id": run_id, "approved": None, "by": by_user_id},
-                )
+            await _expire(tenant_id, run_id, conversation_id, ctx, by_user_id=by_user_id)
             raise ApprovalNotPending("The approval expired, so the conversation was handed to a team member.")
 
         async with tenant_session(tenant_id) as db:
@@ -560,6 +626,8 @@ async def decide_refund(
             refusal_fallback=s.ai_refusal_fallback,
         )
         broker.publish(f"conv:{conversation_id}", "typing", {"active": True})
+        started = time.perf_counter()
+        observability.run_id.set(run_id)
         try:
             decision = {"approve": approve, "note": note, "by": by_name}
             out = await resume_agent(agent_run, decision, checkpointer=checkpointer, thread_id=thread_id)
@@ -575,9 +643,8 @@ async def decide_refund(
         async with tenant_session(tenant_id) as db:
             saved = await db.get(AiRun, run_id)
             saved.status, saved.error = run.status, run.error
-            saved.input_tokens += agent_run.usage.input
-            saved.output_tokens += agent_run.usage.output
-            saved.cache_read_tokens += agent_run.usage.cache_read
+            add_usage(saved, agent_run.usage)
+            add_timing(saved, agent_run, started)
             saved.tool_calls = ctx.log
             await db.commit()
             conversation = await get_conversation(db, conversation_id)

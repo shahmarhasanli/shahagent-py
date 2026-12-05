@@ -92,7 +92,7 @@ async def run_evals(ctx: KnowledgeReaderCtx, db: DB, body: EvalRunRequest | None
         try:
             graded = await evals.grade_answers(db, cases)
         except evals.EvalBudgetExceeded:
-            raise HTTPException(status.HTTP_409_CONFLICT, "The monthly AI token limit is used up") from None
+            raise HTTPException(status.HTTP_409_CONFLICT, "The monthly AI budget is used up") from None
         for result, g in zip(results, graded, strict=True):
             result.answer, result.facts, result.passed, result.note = g.answer, g.facts, g.passed, g.note
         judged = [g for g in graded if g.passed is not None]

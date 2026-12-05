@@ -14,6 +14,7 @@ a scan are kept.
 import asyncio
 import hashlib
 import logging
+import time
 from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage
@@ -71,7 +72,7 @@ async def read_scanned_pages(
     to_read = [p for p in wanted if p not in texts]
     if to_read and await ai.budget_exceeded(tenant_id):
         warnings.append(
-            f"{len(to_read)} scanned page(s) were not read: the monthly AI token budget is used up. "
+            f"{len(to_read)} scanned page(s) were not read: the monthly AI budget is used up. "
             "Reprocess the document once there is budget again."
         )
         to_read = []
@@ -82,13 +83,14 @@ async def read_scanned_pages(
         warnings.append(f"{len(to_read)} scanned page(s) were not read: the OCR model ({ref}) can't read PDF pages.")
         to_read = []
     model = ref.model
-    used_in = used_out = 0
+    used = llm.TokenUsage()
     read_now: list[int] = []
+    started = time.perf_counter()
     unavailable: Exception | None = None
     try:
         for page in to_read:
             try:
-                text, tokens_in, tokens_out = await _read_page(pdf, page, ref)
+                text, usage = await _read_page(pdf, page, ref)
             except Exception as e:
                 if llm.is_transient(e):
                     unavailable = e
@@ -99,7 +101,7 @@ async def read_scanned_pages(
                 log.warning("The model could not read page %s of document %s: %s", page, document_id, e)
                 warnings.append(f"Page {page} could not be read: {getattr(e, 'message', None) or e}")
                 continue
-            used_in, used_out = used_in + tokens_in, used_out + tokens_out
+            used += usage
             read_now.append(page)
             if text is None:
                 warnings.append(f"Page {page} was declined by the model and skipped.")
@@ -112,9 +114,10 @@ async def read_scanned_pages(
                 purpose=RunPurpose.KNOWLEDGE_OCR,
                 provider=ref.provider,
                 model=model,
-                input_tokens=used_in,
-                output_tokens=used_out,
+                usage=used,
                 details=[{"document_id": document_id, "pages": read_now}],
+                duration_ms=round((time.perf_counter() - started) * 1000),
+                model_calls=len(read_now),
             )
             await _save_cache(tenant_id, document_id, sha, texts)
 
@@ -125,18 +128,17 @@ async def read_scanned_pages(
     return OcrResult(texts, " ".join(warnings) or None)
 
 
-async def _read_page(pdf: bytes, page: int, ref: llm.ModelRef) -> tuple[str | None, int, int]:
-    """(Markdown, input tokens, output tokens). Text is None when the model declined."""
+async def _read_page(pdf: bytes, page: int, ref: llm.ModelRef) -> tuple[str | None, llm.TokenUsage]:
+    """(Markdown, tokens used). Text is None when the model declined."""
     s = get_settings()
     single = await asyncio.to_thread(pdf_page, pdf, page)
     message = HumanMessage([llm.profile(ref.provider).pdf_block(single), {"type": "text", "text": OCR_PROMPT}])
     reply = await llm.complete(
         ref, [message], max_tokens=8000, effort=s.knowledge_ocr_effort, refusal_fallback=s.ai_refusal_fallback
     )
-    tokens = (reply.usage.input, reply.usage.output)
     if reply.finish == llm.REFUSED:
-        return None, *tokens
-    return reply.text, *tokens
+        return None, reply.usage
+    return reply.text, reply.usage
 
 
 async def _save_cache(tenant_id: str, document_id: str, sha: str, texts: dict[int, str]) -> None:
