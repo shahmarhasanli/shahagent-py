@@ -150,7 +150,7 @@ async def write_contexts(
         return ContextResult(
             contexts,
             False,
-            f"Context was not written for {len(missing)} chunk(s): the monthly AI token budget is used up. "
+            f"Context was not written for {len(missing)} chunk(s): the monthly AI budget is used up. "
             "Reprocess the document once there is budget again.",
         )
 

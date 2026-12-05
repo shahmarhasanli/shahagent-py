@@ -17,6 +17,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 
 from langchain_core.messages import HumanMessage
 from sqlalchemy import or_, select
@@ -24,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.tenancy import session_tenant
-from app.features.ai import llm
+from app.features.ai import llm, pricing
 from app.features.ai import service as ai
 from app.features.ai.models import RunPurpose
 from app.features.knowledge import rerank, service
@@ -176,14 +177,19 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
     gate = asyncio.Semaphore(max(1, s.knowledge_eval_concurrency))
     judge = llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model)
     totals = llm.TokenUsage()
-    billed = 0  # answers and grading may use different providers, so each is weighted as its own
+    # Answers and grading may use different providers and models, so each part is weighted and
+    # priced as its own; the cost is None once any part has no price.
+    billed = 0
+    cost: Decimal | None = Decimal(0)
 
     async def one(case: Case) -> Graded:
-        nonlocal billed, totals
+        nonlocal billed, totals, cost
         async with gate:
             answer, run = await ai.answer_for_eval(tenant_id, case.question)
             totals += llm.TokenUsage(run.input_tokens, run.output_tokens, run.cache_read_tokens, run.cache_write_tokens)
             billed += run.billed_tokens
+            unused = run.billed_tokens == 0 and run.cost_usd is None
+            cost = _plus(cost, Decimal(0) if unused else run.cost_usd)
             if run.status != "completed":
                 return Graded(answer=answer or None, passed=False, note=run.error or run.status)
             if not case.expected_facts and case.expected_document_id:
@@ -197,6 +203,7 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
                 return Graded(answer=answer, note=f"Not graded: {type(e).__name__}")
             totals += usage
             billed += llm.billed_tokens(judge.provider, usage)
+            cost = _plus(cost, pricing.cost_usd(judge.provider, judge.model, usage))
             if case.expected_document_id is None:  # should say it doesn't know
                 passed = verdict["declines"]
             else:
@@ -214,8 +221,13 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
                 model=judge.model,
                 usage=totals,
                 billed=billed,
+                cost=cost,
                 details=[{"cases": min(len(cases), MAX_ANSWER_CASES)}],
             )
+
+
+def _plus(total: Decimal | None, part: Decimal | None) -> Decimal | None:
+    return None if total is None or part is None else total + part
 
 
 async def _judge(case: Case, answer: str) -> tuple[dict, llm.TokenUsage]:

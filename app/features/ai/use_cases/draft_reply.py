@@ -4,7 +4,7 @@ send (ai.draft and conversations.read). Nothing is posted.
 The draft acts as the member: it is offered only the AI tools they may use, and knowledge search
 reads what they may read, staff-only and restricted documents included. `sources` lists the
 documents it used, with their visibility, so the member can check staff-only content before
-sending. Counts against the monthly AI token limit (409 when it is spent); recorded as a run with
+sending. Counts against the monthly AI limits (409 when one is reached); recorded as a run with
 purpose `draft`.
 """
 
@@ -55,8 +55,8 @@ async def draft_reply(
         text, run, found = await agent.draft_reply(
             ctx.tenant_id, conversation_id, Actor.from_ctx(ctx), (body or DraftRequest()).instruction
         )
-    except agent.DraftBudgetExceeded:
-        raise HTTPException(status.HTTP_409_CONFLICT, "The monthly AI token limit is used up") from None
+    except agent.DraftBudgetExceeded as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
     except agent.NothingToDraft as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from None
     sources: list[DraftSource] = []

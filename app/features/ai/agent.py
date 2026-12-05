@@ -95,7 +95,8 @@ helpful person types in a chat window: no markdown headings or tables.
 
 
 class DraftBudgetExceeded(Exception):
-    pass
+    def __init__(self, limit: str = "monthly AI token limit"):
+        super().__init__(f"The {limit} is used up")
 
 
 class NothingToDraft(Exception):
@@ -233,13 +234,14 @@ async def _prepare(tenant_id: str, conversation_id: str) -> Prepared | None:
         model = workspace_model(ai)
         usage = await monthly_usage(db, ai)
         if usage.exceeded:
-            db.add(_new_run(tenant_id, conversation_id, model, "budget_exceeded", "Monthly AI token limit reached"))
+            limit = usage.describe_limit()
+            db.add(_new_run(tenant_id, conversation_id, model, "budget_exceeded", f"{limit.capitalize()} reached"))
             await db.commit()
             await add_message(
                 db,
                 conversation,
                 sender_type=SenderType.system,
-                body="AI did not reply: this workspace has used its monthly AI token limit. Please reply manually.",
+                body=f"AI did not reply: this workspace has reached its {limit}. Please reply manually.",
                 is_internal=True,
             )
             return None
@@ -318,8 +320,9 @@ async def draft_reply(
         if conversation is None:
             raise NothingToDraft("Conversation not found")
         ai = await get_ai_settings(db, tenant_id)
-        if (await monthly_usage(db, ai)).exceeded:
-            raise DraftBudgetExceeded
+        usage = await monthly_usage(db, ai)
+        if usage.exceeded:
+            raise DraftBudgetExceeded(usage.describe_limit())
         transcript = _transcript(await recent_messages(db, conversation_id, s.ai_history_messages))
         instruction = (instruction or "").strip()
         if not transcript and not instruction:

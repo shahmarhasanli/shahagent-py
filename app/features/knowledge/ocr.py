@@ -71,7 +71,7 @@ async def read_scanned_pages(
     to_read = [p for p in wanted if p not in texts]
     if to_read and await ai.budget_exceeded(tenant_id):
         warnings.append(
-            f"{len(to_read)} scanned page(s) were not read: the monthly AI token budget is used up. "
+            f"{len(to_read)} scanned page(s) were not read: the monthly AI budget is used up. "
             "Reprocess the document once there is budget again."
         )
         to_read = []

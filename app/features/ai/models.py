@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     JSON,
@@ -9,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     LargeBinary,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -37,6 +39,8 @@ class TenantAiSettings(Base):
     effort: Mapped[str | None] = mapped_column(String(10), nullable=True)
     # Input + output tokens per calendar month (UTC). Null = use the server default.
     monthly_token_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # USD per calendar month; null: AI_DEFAULT_MONTHLY_COST_LIMIT_USD. Needs a price for the model.
+    monthly_cost_limit_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
@@ -79,6 +83,7 @@ class AiRun(TenantOwned, Base):
     # What the token budget counts: output plus input weighted the way the provider bills cache
     # reads and writes, halved for batches (llm.billed_tokens).
     billed_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True)  # null: model has no price
     tool_calls: Mapped[list] = mapped_column(JSON, default=list)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The staff member a staff run (a draft) acted for; None for customer runs and background work.
@@ -115,6 +120,7 @@ class AiProviderUsage(TenantOwned, Base):
     model: Mapped[str] = mapped_column(String(100))
     tokens: Mapped[int] = mapped_column(BigInteger, default=0)
     requests: Mapped[int] = mapped_column(Integer, default=0)
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True)
 
     __table_args__ = (UniqueConstraint("tenant_id", "day", "purpose", "model", name="uq_ai_provider_usage_day"),)
 

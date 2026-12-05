@@ -41,8 +41,16 @@ class Settings(BaseSettings):
     ai_approval_ttl_hours: int = 48
     # Failed identity checks allowed per conversation before the AI hands off to a human.
     ai_max_verification_attempts: int = 3
-    # Per-workspace monthly cap (input + output tokens) when the workspace sets none. "none" in .env = no cap.
+    # Per-workspace monthly cap in billed tokens (output + input weighted for caching, see
+    # llm.billed_tokens) when the workspace sets none. "none" in .env = no cap.
     ai_default_monthly_token_limit: int | None = 5_000_000
+    # Per-workspace monthly cap in USD when the workspace sets none (default: no money cap).
+    # Whichever limit is reached first stops the AI.
+    ai_default_monthly_cost_limit_usd: float | None = None
+    # USD per million tokens, keyed "provider:model" (JSON in .env), e.g.
+    # {"anthropic:claude-opus-5-5": {"input": 5, "output": 25}, "voyage:voyage-4": {"input": 0.06}}.
+    # cache_read / cache_write prices are optional. Models without a price have no cost.
+    ai_model_prices: dict[str, dict[str, float]] = {}
 
     # Public widget abuse limits
     widget_sessions_per_ip_per_hour: int = 20
