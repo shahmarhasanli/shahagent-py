@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from app.config import get_settings
+from app.core.metrics import router as metrics_router
 from app.core.observability import RequestIdMiddleware, configure_logging
 from app.core.tracing import setup_tracing
 from app.db import engine, init_db
@@ -42,6 +43,8 @@ app.add_middleware(
 )
 app.add_middleware(RequestIdMiddleware)  # outermost: every response gets the ID
 setup_tracing(app, engine)  # only with OTEL_EXPORTER_OTLP_ENDPOINT set
+
+app.include_router(metrics_router)  # GET /metrics, 404 unless METRICS_ENABLED
 
 for feature_router in feature_routers():
     app.include_router(feature_router, prefix="/api")

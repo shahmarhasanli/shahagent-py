@@ -37,7 +37,7 @@ from sqlalchemy import ColumnElement, and_, delete, func, literal_column, or_, s
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.core import tracing
+from app.core import metrics, tracing
 from app.core.tenancy import session_tenant, tenant_session
 from app.db import utcnow
 from app.features.ai import service as ai
@@ -149,7 +149,9 @@ async def search(
     if tracing.capture_content():
         attrs["knowledge.queries"] = tracing.content(phrasings)
     with tracing.span("knowledge.search", attrs) as current:
+        started = time.perf_counter()
         results = await _search(db, queries, top_k, audience, **kwargs)
+        metrics.search_done(time.perf_counter() - started)
         current.set_attribute("knowledge.results", len(results))
         return results
 

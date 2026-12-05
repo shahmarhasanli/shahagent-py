@@ -47,6 +47,15 @@ class Settings(BaseSettings):
     ai_refund_approvals: bool = True
     # A refund approval not decided within this many hours goes to a human instead.
     ai_approval_ttl_hours: int = 48
+    # Maintenance worker (app/features/ai/worker.py): expires overdue refund approvals and clears
+    # the step and tool details of runs older than AI_RUN_DETAIL_DAYS (totals are kept).
+    ai_maintenance_worker_enabled: bool = True
+    ai_maintenance_interval_seconds: float = 900
+    ai_run_detail_days: int = 90
+    # Prometheus metrics on GET /metrics (needs the observability group). With METRICS_TOKEN set,
+    # scrapers must send "Authorization: Bearer <token>".
+    metrics_enabled: bool = False
+    metrics_token: str | None = None
     # Failed identity checks allowed per conversation before the AI hands off to a human.
     ai_max_verification_attempts: int = 3
     # Per-workspace monthly cap in billed tokens (output + input weighted for caching, see

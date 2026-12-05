@@ -33,7 +33,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
-from app.core import tracing
+from app.core import metrics, tracing
 from app.features.ai import llm
 from app.features.ai.tools import ToolContext, execute_tool, file_refund
 
@@ -115,6 +115,7 @@ async def run_tools(state: AgentState, runtime: Runtime[AgentRun]) -> AgentState
             text, is_error = await execute_tool(ctx, call["name"], call["args"])
             step = {"kind": "tool", "name": call["name"], "ms": _ms(started), "ok": not is_error}
             current.set_attribute("ai.tool.ok", not is_error)
+            metrics.tool_call(call["name"], not is_error)
             if is_error:
                 step["error_category"] = _error_category(text)
                 current.set_attribute("error.type", step["error_category"] or "tool_error")

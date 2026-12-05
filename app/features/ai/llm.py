@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import os
+import time
 from dataclasses import dataclass
 
 import anthropic
@@ -30,7 +31,7 @@ from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.runnables import Runnable
 
 from app.config import get_settings
-from app.core import tracing
+from app.core import metrics, tracing
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
@@ -546,7 +547,9 @@ async def complete(
     )
     runnable = p.bind_tools(chat, tools or [])
     with _model_span(ref, max_tokens, messages) as current:
+        started = time.perf_counter()
         message = await runnable.ainvoke(messages, **p.call_options(cache=cache))
+        metrics.model_call(ref.provider, ref.model, time.perf_counter() - started)
         finish = p.finish(message)
         reply = Reply(message, finish, p.usage(message), p.refusal(message) if finish == REFUSED else None)
         _end_model_span(current, reply.usage, finish, message)
@@ -562,7 +565,9 @@ async def structured(
         raise ValueError(f"{ref.provider} models can't return structured output here")
     chat = p.chat_model(ref.model, max_tokens=max_tokens, effort=effort if p.supports.effort else None)
     with _model_span(ref, max_tokens, messages) as current:
+        started = time.perf_counter()
         out = await chat.with_structured_output(schema, method="json_schema", include_raw=True).ainvoke(messages)
+        metrics.model_call(ref.provider, ref.model, time.perf_counter() - started)
         usage = p.usage(out["raw"])
         _end_model_span(current, usage, p.finish(out["raw"]), out["raw"])
     if out.get("parsing_error") is not None or not isinstance(out.get("parsed"), dict):

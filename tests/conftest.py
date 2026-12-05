@@ -11,6 +11,7 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["JWT_SECRET"] = "test-secret-test-secret-test-secret"
 os.environ["VOYAGE_API_KEY"] = ""  # no real embeddings calls; tests install a fake embedder
 os.environ["KNOWLEDGE_WORKER_ENABLED"] = "false"  # tests run ingestion jobs with the `ingest` fixture
+os.environ["AI_MAINTENANCE_WORKER_ENABLED"] = "false"  # tests call ai.worker.worker.run_once()
 os.environ["STORAGE_DIR"] = tempfile.mkdtemp(prefix="shahagent-test-storage-")
 
 import httpx  # noqa: E402

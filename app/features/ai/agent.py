@@ -26,7 +26,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from sqlalchemy import update
 
 from app.config import get_settings
-from app.core import observability
+from app.core import metrics, observability
 from app.core.events import broker
 from app.core.tenancy import tenant_session
 from app.db import new_id
@@ -416,6 +416,7 @@ async def _run_model(
     add_usage(run, agent_run.usage)
     add_timing(run, agent_run, started)
     run.tool_calls = ctx.log
+    metrics.run_finished(run.purpose, run.provider, run.model, run.status, run.duration_ms / 1000)
     return run, reply_text, ctx
 
 
@@ -497,6 +498,74 @@ async def _save(tenant_id: str, conversation_id: str, run: AiRun, reply_text: st
 # ---------- staff decisions on paused runs ----------
 
 
+def _resume_context(tenant_id: str, conversation_id: str, contact_id: str | None, run: AiRun) -> ToolContext:
+    return ToolContext(
+        tenant_id=tenant_id,
+        conversation_id=conversation_id,
+        contact_id=contact_id,
+        log=list(run.tool_calls or []),
+        allowed=frozenset(t.name for t in tools_for(None, None, frozenset())),
+        approvals=True,
+    )
+
+
+async def _expire(
+    tenant_id: str, run_id: str, conversation_id: str, ctx: ToolContext, *, by_user_id: str | None
+) -> None:
+    """A claimed approval that waited too long: hand the conversation to a human, drop the saved
+    state and close the inbox card."""
+    s = get_settings()
+    await execute_tool(
+        ctx, "handoff_to_human", {"reason": f"A refund waited more than {s.ai_approval_ttl_hours} hours for approval."}
+    )
+    await TenantCheckpointer(tenant_id).adelete_thread(f"run:{run_id}")
+    async with tenant_session(tenant_id) as db:
+        run = await db.get(AiRun, run_id)
+        run.status, run.error, run.tool_calls = "approval_expired", "Approval not decided in time", ctx.log
+        await db.commit()
+        await add_message(
+            db,
+            await get_conversation(db, conversation_id),
+            sender_type=SenderType.system,
+            body=f"Refund approval expired after {s.ai_approval_ttl_hours} hours; a team member takes over.",
+            is_internal=True,
+            meta={"event": EVENT_REFUND_DECIDED, "run_id": run_id, "approved": None, "by": by_user_id},
+        )
+
+
+async def expire_approval(tenant_id: str, run_id: str) -> bool:
+    """Expire one overdue approval (the maintenance worker). Uses the same claim as a decision, so
+    a decision or another worker process racing it can't act twice. Returns whether it expired."""
+    cutoff = datetime.now(UTC) - timedelta(hours=get_settings().ai_approval_ttl_hours)
+    async with tenant_session(tenant_id) as db:
+        run = await db.get(AiRun, run_id)
+        if run is None or run.conversation_id is None:
+            return False
+        conversation_id = run.conversation_id
+    async with _locks[conversation_id]:
+        async with tenant_session(tenant_id) as db:
+            claimed = await db.execute(
+                update(AiRun)
+                .where(AiRun.id == run_id, AiRun.status == APPROVAL_STATUS, AiRun.created_at < cutoff)
+                .values(status="resuming")
+            )
+            await db.commit()
+            if claimed.rowcount == 0:
+                return False
+            run = await db.get(AiRun, run_id)
+            conversation = await get_conversation(db, conversation_id)
+            contact_id = conversation.contact_id if conversation else None
+        observability.run_id.set(run_id)
+        await _expire(
+            tenant_id,
+            run_id,
+            conversation_id,
+            _resume_context(tenant_id, conversation_id, contact_id, run),
+            by_user_id=None,
+        )
+        return True
+
+
 async def decide_refund(
     tenant_id: str, run_id: str, *, approve: bool, note: str | None, by_user_id: str, by_name: str
 ) -> tuple[AiRun, Message | None]:
@@ -526,35 +595,11 @@ async def decide_refund(
             expired = run.created_at < datetime.now(UTC) - timedelta(hours=s.ai_approval_ttl_hours)
             contact_id = conversation.contact_id if conversation else None
 
-        ctx = ToolContext(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            contact_id=contact_id,
-            log=list(run.tool_calls or []),
-            allowed=frozenset(t.name for t in tools_for(None, None, frozenset())),
-            approvals=True,
-        )
+        ctx = _resume_context(tenant_id, conversation_id, contact_id, run)
         checkpointer = TenantCheckpointer(tenant_id)
         thread_id = f"run:{run_id}"
         if expired:
-            await execute_tool(
-                ctx,
-                "handoff_to_human",
-                {"reason": f"A refund waited more than {s.ai_approval_ttl_hours} hours for approval."},
-            )
-            await checkpointer.adelete_thread(thread_id)
-            async with tenant_session(tenant_id) as db:
-                run = await db.get(AiRun, run_id)
-                run.status, run.error, run.tool_calls = "approval_expired", "Approval not decided in time", ctx.log
-                await db.commit()
-                await add_message(
-                    db,
-                    await get_conversation(db, conversation_id),
-                    sender_type=SenderType.system,
-                    body=f"Refund approval expired after {s.ai_approval_ttl_hours} hours; a team member takes over.",
-                    is_internal=True,
-                    meta={"event": EVENT_REFUND_DECIDED, "run_id": run_id, "approved": None, "by": by_user_id},
-                )
+            await _expire(tenant_id, run_id, conversation_id, ctx, by_user_id=by_user_id)
             raise ApprovalNotPending("The approval expired, so the conversation was handed to a team member.")
 
         async with tenant_session(tenant_id) as db:

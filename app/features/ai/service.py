@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.core import metrics
 from app.core.tenancy import session_tenant, tenant_session
 from app.db import new_id
 from app.features.ai import llm, pricing
@@ -227,6 +228,7 @@ def add_usage(
         cost = pricing.cost_usd(run.provider, run.model, usage, batch=batch, cache_ttl=cache_ttl)
     if cost is not None:
         run.cost_usd = (run.cost_usd or Decimal(0)) + cost
+    metrics.tokens_used(run.provider, run.model, run.purpose, usage, billed, cost)
 
 
 async def record_usage(
@@ -259,6 +261,7 @@ async def record_usage(
         steps=[],
     )
     add_usage(run, usage, batch=batch, cache_ttl=cache_ttl, billed=billed, cost=cost)
+    metrics.run_finished(purpose, provider, model, status, duration_ms / 1000)
     async with tenant_session(tenant_id) as db:
         db.add(run)
         await db.commit()
