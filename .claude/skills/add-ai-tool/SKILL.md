@@ -38,6 +38,13 @@ Add a `Tool(name, description, _schema({...}), _<name>)` to `TOOLS`:
   that may be missing.
 - The description says what it does, the input with an example, what it returns, and when to
   use a similar tool instead.
+- `audiences=frozenset({CUSTOMER})` (the default), `{STAFF}` or both: customer replies, staff drafts
+  (which act as the team member), or both.
+- For a staff tool, `permissions=("module.read", ...)`: the permission codes the API already uses
+  for the same data or action (`app/features/roles/service.py` `PERMISSIONS`). Add a catalog entry
+  (with EN + AZ labels in `frontend/features/roles/strings.py`) if none fits. A staff run with a
+  `ctx.actor` must only read or change what that member could through the API.
+- Keep the name within 36 characters (it is the access-grant id for tool rules).
 
 If it needs a guard, write `async def <guard>(ctx, name, args) -> str | None` (return a message
 to block and redirect, `None` to allow) and add it to `PRE_TOOL_HOOKS`.

@@ -30,6 +30,10 @@ def ingest_customer_message(conversation_id: str, body: str, auto_reply: bool) -
     return api.post(f"/conversations/{conversation_id}/inbound", json={"body": body, "auto_reply": auto_reply})
 
 
+def ai_draft(conversation_id: str, instruction: str | None) -> dict:
+    return api.post(f"/ai/conversations/{conversation_id}/draft", json={"instruction": instruction or None})
+
+
 def ai_reply_now(conversation_id: str) -> dict | None:
     return api.post(f"/ai/conversations/{conversation_id}/reply")
 

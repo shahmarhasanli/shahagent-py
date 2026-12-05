@@ -3,8 +3,8 @@
 from fastapi import APIRouter
 from pydantic import BaseModel, EmailStr
 
-from app.core.deps import DB, Ctx
-from app.features.contacts.dependencies import get_contact_or_404
+from app.core.deps import DB
+from app.features.contacts.dependencies import ContactManagerCtx, get_contact_or_404
 from app.features.contacts.schemas import ContactOut
 
 router = APIRouter()
@@ -20,7 +20,7 @@ class ContactUpdate(BaseModel):
 
 
 @router.patch("/{contact_id}", response_model=ContactOut)
-async def update_contact(contact_id: str, body: ContactUpdate, ctx: Ctx, db: DB):
+async def update_contact(contact_id: str, body: ContactUpdate, ctx: ContactManagerCtx, db: DB):
     contact = await get_contact_or_404(db, contact_id)
     for key, value in body.model_dump(exclude_unset=True).items():
         setattr(contact, key, value)

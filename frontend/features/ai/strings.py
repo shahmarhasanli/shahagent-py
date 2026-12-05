@@ -1,5 +1,16 @@
 STRINGS = {
     "en": {
+        "ai_tools": "AI tools",
+        "ai_tools_help": "What the AI may do. Customer replies use the customer tools; drafts for the team act "
+        "as that team member and use only the staff tools they have permission for.",
+        "tool_for_customer": "customer replies",
+        "tool_for_staff": "team drafts",
+        "tool_needs": "Team members need",
+        "tool_customer_only": "Used only when the AI answers customers, so it can't be limited to roles.",
+        "tool_access": "Who on the team may use it",
+        "restrict_tool": "Limit to chosen roles and members",
+        "restrict_tool_help": "In drafts, only the roles and members chosen below (and people who manage AI) "
+        "can use this tool.",
         "ai_settings": "AI assistant",
         "tokens_used": "Tokens used this month",
         "token_limit": "Monthly limit",
@@ -22,6 +33,18 @@ STRINGS = {
         "provider_purpose_rerank": "Reranking",
     },
     "az": {
+        "ai_tools": "AI alətləri",
+        "ai_tools_help": "AI-ın nə edə biləcəyi. Müştəri cavabları müştəri alətlərindən istifadə edir; komanda "
+        "üçün qaralamalar həmin əməkdaşın adından işləyir və yalnız onun icazəsi olan alətlərdən istifadə edir.",
+        "tool_for_customer": "müştəri cavabları",
+        "tool_for_staff": "komanda qaralamaları",
+        "tool_needs": "Əməkdaşlara lazımdır",
+        "tool_customer_only": "Yalnız AI müştərilərə cavab verəndə istifadə olunur, ona görə rollarla "
+        "məhdudlaşdırıla bilməz.",
+        "tool_access": "Komandada kim istifadə edə bilər",
+        "restrict_tool": "Seçilmiş rollar və üzvlərlə məhdudlaşdır",
+        "restrict_tool_help": "Qaralamalarda bu alətdən yalnız aşağıda seçilən rollar və üzvlər (və AI-ı idarə "
+        "edənlər) istifadə edə bilər.",
         "ai_settings": "AI köməkçi",
         "tokens_used": "Bu ay istifadə olunan tokenlər",
         "token_limit": "Aylıq limit",

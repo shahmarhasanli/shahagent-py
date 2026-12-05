@@ -14,9 +14,9 @@ from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
 
 from app.config import get_settings
-from app.core.deps import DB, Ctx
+from app.core.deps import DB
 from app.features.knowledge import service as knowledge
-from app.features.knowledge.dependencies import reader_of
+from app.features.knowledge.dependencies import KnowledgeReaderCtx, reader_of
 
 router = APIRouter()
 
@@ -34,7 +34,7 @@ class KnowledgeSearchHit(BaseModel):
 
 @router.get("/search", response_model=list[KnowledgeSearchHit])
 async def search(
-    ctx: Ctx,
+    ctx: KnowledgeReaderCtx,
     db: DB,
     q: list[str] = Query(..., description="The question; repeat for other phrasings (max 3)"),
     top_k: int = Query(5, ge=1, le=20),

@@ -1,7 +1,7 @@
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, is_admin
+from core.ui import call, can
 from features.workspaces import api
 
 ROLES = ["agent", "admin", "owner"]
@@ -16,7 +16,7 @@ def render() -> None:
         use_container_width=True,
     )
 
-    if not is_admin():
+    if not can("members.manage"):
         return
     st.subheader(t("add_member"))
     with st.form("add_member", clear_on_submit=True):

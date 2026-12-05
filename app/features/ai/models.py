@@ -31,6 +31,7 @@ class RunPurpose:
     KNOWLEDGE_OCR = "knowledge_ocr"  # reading scanned PDF pages of a knowledge document
     KNOWLEDGE_CONTEXT = "knowledge_context"  # writing contextual-retrieval context for chunks
     KNOWLEDGE_EVAL = "knowledge_eval"  # answering and grading evaluation questions
+    DRAFT = "draft"  # a reply drafted for a staff member, acting as them
 
 
 class ProviderPurpose:
@@ -61,7 +62,23 @@ class AiRun(TenantOwned, Base):
     cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
     tool_calls: Mapped[list] = mapped_column(JSON, default=list)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The staff member a staff run (a draft) acted for; None for customer runs and background work.
+    acting_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class AiToolRule(TenantOwned, Base):
+    """A workspace's access rule for one AI tool in staff runs. No row, or `restricted` false: every
+    member with the tool's permissions may use it. Restricted: only `ai.manage` holders and the
+    roles and members granted access (roles.models.AccessGrant, resource type ai_tool)."""
+
+    __tablename__ = "ai_tool_rules"
+    __table_args__ = (UniqueConstraint("tenant_id", "tool_name", name="uq_ai_tool_rules_tenant_tool"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    tool_name: Mapped[str] = mapped_column(String(64))
+    restricted: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class AiProviderUsage(TenantOwned, Base):

@@ -2,4 +2,4 @@
 
 from features import PageSpec
 
-PAGE = PageSpec(title_key="inbox", icon="💬", url_path="inbox", default=True)
+PAGE = PageSpec(title_key="inbox", icon="💬", url_path="inbox", default=True, permission="conversations.read")

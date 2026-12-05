@@ -13,6 +13,7 @@ MANAGE = "knowledge.manage"
 # Staff who may add, edit, delete and restrict knowledge (owners and admins, plus custom roles
 # that carry the permission).
 KnowledgeManagerCtx = requires(MANAGE)
+KnowledgeReaderCtx = requires("knowledge.read")
 
 
 def reader_of(ctx: Ctx) -> Reader:

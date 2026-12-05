@@ -1,7 +1,7 @@
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, fmt_time, is_admin
+from core.ui import access_form, call, can, fmt_time
 from features.ai import api
 
 EFFORTS = [None, "low", "medium", "high", "xhigh", "max"]
@@ -72,13 +72,52 @@ def _settings_form(s: dict, admin: bool) -> None:
                 st.rerun()
 
 
+def _tools() -> None:
+    """Which AI tools team members may use when the AI drafts for them (ai.manage)."""
+    st.subheader(t("ai_tools"))
+    st.caption(t("ai_tools_help"))
+    tools = call(api.list_tools) or []
+    subjects = call(api.access_subjects)
+    for tool in tools:
+        staff = "staff" in tool["audiences"]
+        who = " · ".join(t(f"tool_for_{a}") for a in tool["audiences"])
+        lock = f" · :orange-badge[🔒 {t('restricted')}]" if tool["restricted"] else ""
+        with st.expander(f"`{tool['name']}` · {who}{lock}"):
+            st.caption(tool["description"])
+            if tool["permissions"]:
+                st.caption(
+                    t("tool_needs")
+                    + ": "
+                    + ", ".join(t("permission_" + p.replace(".", "_")) for p in tool["permissions"])
+                )
+            if not staff:
+                st.caption(t("tool_customer_only"))
+                continue
+            if subjects is None:
+                continue
+            saved = access_form(
+                f"tool_access_{tool['name']}",
+                subjects,
+                restricted=tool["restricted"],
+                role_ids=tool["role_ids"],
+                user_ids=tool["user_ids"],
+                title=t("tool_access"),
+                toggle_label=t("restrict_tool"),
+                toggle_help=t("restrict_tool_help"),
+            )
+            if saved and call(api.set_tool_access, tool["name"], *saved, success=t("saved")):
+                st.rerun()
+
+
 def render() -> None:
     st.title(t("ai_settings"))
     _usage()
     settings = call(api.get_settings)
     if settings is None:
         return
-    admin = is_admin()
+    admin = can("ai.manage")
     if not admin:
         st.info(t("admin_only_edit"))
     _settings_form(settings, admin)
+    if admin:
+        _tools()

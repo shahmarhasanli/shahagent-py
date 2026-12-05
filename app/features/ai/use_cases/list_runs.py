@@ -6,9 +6,9 @@ from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
-from app.core.deps import DB, Ctx
+from app.core.deps import DB
 from app.features.ai.models import AiRun
-from app.features.conversations.dependencies import get_conversation_or_404
+from app.features.conversations.dependencies import ConversationReaderCtx, get_conversation_or_404
 
 router = APIRouter()
 
@@ -24,11 +24,13 @@ class AiRunOut(BaseModel):
     cache_read_tokens: int
     tool_calls: list
     error: str | None
+    purpose: str = "reply"  # reply | draft | knowledge_*
+    acting_user_id: str | None = None  # the team member a draft was written for
     created_at: datetime
 
 
 @router.get("/conversations/{conversation_id}/runs", response_model=list[AiRunOut])
-async def list_runs(conversation_id: str, ctx: Ctx, db: DB):
+async def list_runs(conversation_id: str, ctx: ConversationReaderCtx, db: DB):
     await get_conversation_or_404(db, conversation_id)
     rows = await db.scalars(
         select(AiRun).where(AiRun.conversation_id == conversation_id).order_by(AiRun.created_at.desc()).limit(50)

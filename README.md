@@ -271,6 +271,27 @@ tie) and warns about too few questions (`few_cases`, under 10) or no unanswerabl
 `KNOWLEDGE_RERANK_MIN_SCORE`); the staff page has a button for it. Needs the reranker. Chunk size
 and other ingestion settings need a re-index per value, so they aren't tuned this way.
 
+### Permissions by module
+
+Every staff endpoint needs a permission (`tests/test_module_permissions.py` fails on a new endpoint
+without one). Owners and admins hold all of them. Custom roles (`/api/roles`) add permissions to
+members. What agents get is set per workspace: `GET`/`PUT /api/roles/base/agent` (Roles page,
+"What every agent can do"). `{"reset": true}` restores the defaults, marked ✓ below.
+
+| Permission | Lets a member | Agent default |
+|---|---|---|
+| `conversations.read` | see the inbox, messages, live updates and AI runs | ✓ |
+| `conversations.reply` | reply, write notes, change status and AI mute, start conversations, "reply with AI now" | ✓ |
+| `contacts.read` / `contacts.manage` | see contacts / add, edit and delete them | ✓ / ✓ |
+| `knowledge.read` / `knowledge.manage` | search and read the knowledge base / change and restrict it | ✓ / |
+| `ai.draft` / `ai.manage` | draft replies with AI / change AI settings and tool access | ✓ / |
+| `widgets.manage` | create and edit website chat widgets | |
+| `members.manage`, `roles.manage` | add team members; manage roles and agent defaults (owners and admins only) | |
+
+Reading workspace setup (`GET /api/workspace`, members, roles, AI settings and usage, widgets)
+stays open to every member. `GET /api/workspace` returns the caller's `permissions`, and the staff
+app hides pages and buttons the member can't use. The API checks every call either way.
+
 ## Quick tour
 
 1. `POST /api/auth/register` creates a user and a workspace and returns a token plus workspace ids.
@@ -387,7 +408,40 @@ When a customer message arrives, a background task runs `agent.respond`:
 - If Claude refuses, the conversation goes to a human instead of leaving the customer with no reply.
 
 To add a tool, write a handler in `app/features/ai/tools.py` and register it in `TOOLS`
-(the `add-ai-tool` Claude skill walks through it).
+with its `audiences` (`customer`, `staff`) and, for staff runs, the `permissions` a team member
+needs (the `add-ai-tool` Claude skill walks through it).
+
+### Drafting with AI (staff)
+
+`POST /api/ai/conversations/{id}/draft` (needs `ai.draft` and `conversations.read`, body
+`{"instruction": "offer Saturday at 10:00"}`, optional) has Claude write the next message for the
+team member to edit and send. In the staff app: "✨ Draft with AI" above the reply box.
+
+- The draft **acts as the team member**. It is offered only the staff tools they hold the
+  permissions for (today `search_knowledge_base` with `knowledge.read`, and `get_customer_history`
+  with `contacts.read` + `conversations.read`). The `tool_access` pre-tool hook refuses anything
+  else, so a model that calls another tool gets a permission error.
+- Knowledge search reads what that member may read, staff-only and restricted documents included.
+  The response lists the documents used with their visibility, and the staff app warns when a
+  staff-only one was used.
+- Nothing is posted. The run is recorded with purpose `draft` and `acting_user_id`, and counts
+  against the monthly token limit (409 when it is spent).
+- Customer replies are unchanged: no team member is behind them, so they get the customer tools
+  only.
+
+### AI tool access
+
+`PUT /api/ai/tools/{name}/access` (needs `ai.manage`) limits a staff tool to chosen custom roles
+and/or members, with `{"restricted": true, "role_ids": [...], "user_ids": [...]}`. `GET /api/ai/tools`
+lists every tool with who it is for, the permissions it needs and its rule. In the staff app: AI
+page, "AI tools".
+
+- A restricted tool is offered to a member's draft only if they hold its permissions **and** hold
+  `ai.manage` or are granted it, by name or through an active custom role. Restricted with nobody
+  chosen leaves it to `ai.manage` holders.
+- Rules apply to staff runs only. Customer-only tools can't be restricted (422).
+- Grants share the `access_grants` table with restricted documents, so deleting or deactivating a
+  role, or taking it from a member, revokes the access at once.
 
 ### Tool errors, identity checks and refunds
 

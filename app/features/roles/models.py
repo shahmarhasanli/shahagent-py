@@ -34,10 +34,24 @@ class MemberRole(TenantOwned, Base):
     role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), index=True)
 
 
+class BaseRolePermissions(TenantOwned, Base):
+    """A workspace's own permissions for a base role. Only `agent` today: owners and admins always
+    hold every permission. No row: roles.service.DEFAULT_AGENT_PERMISSIONS."""
+
+    __tablename__ = "base_role_permissions"
+    __table_args__ = (UniqueConstraint("tenant_id", "role", name="uq_base_role_permissions_tenant_role"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    role: Mapped[str] = mapped_column(String(20))
+    permissions: Mapped[list[str]] = mapped_column(JSON, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class ResourceType:
     """Kinds of items an access grant can open up. AI tools and modules come later."""
 
     KNOWLEDGE_DOCUMENT = "knowledge_document"
+    AI_TOOL = "ai_tool"  # resource_id is the tool's name
 
 
 class SubjectType:

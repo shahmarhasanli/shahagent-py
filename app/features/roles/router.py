@@ -5,18 +5,22 @@ from fastapi import APIRouter
 from app.features.roles.use_cases import (
     create_role,
     delete_role,
+    get_agent_defaults,
     list_permissions,
     list_role_members,
     list_roles,
+    set_agent_defaults,
     set_member_roles,
     update_role,
 )
 
 PREFIX = "/roles"
 router = APIRouter(tags=["roles"])
-# Static paths (/permissions, /members) before /{role_id}.
+# Static paths (/permissions, /members, /base) before /{role_id}.
 for use_case in (
     list_permissions,
+    get_agent_defaults,
+    set_agent_defaults,
     list_role_members,
     set_member_roles,
     list_roles,

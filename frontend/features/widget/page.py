@@ -1,7 +1,7 @@
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, is_admin
+from core.ui import call, can
 from features.widget import api
 
 
@@ -35,7 +35,7 @@ def _widget_form(key: str, w: dict | None = None) -> dict | None:
 
 def render() -> None:
     st.title(t("widgets"))
-    admin = is_admin()
+    admin = can("widgets.manage")
 
     if admin:
         with st.expander(t("new_widget")):

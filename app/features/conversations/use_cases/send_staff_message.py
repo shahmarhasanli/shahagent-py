@@ -3,8 +3,8 @@
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
-from app.core.deps import DB, Ctx
-from app.features.conversations.dependencies import get_conversation_or_404
+from app.core.deps import DB
+from app.features.conversations.dependencies import ConversationReplierCtx, get_conversation_or_404
 from app.features.conversations.models import SenderType
 from app.features.conversations.schemas import MessageOut
 from app.features.conversations.service import add_message
@@ -18,7 +18,7 @@ class EmployeeMessageIn(BaseModel):
 
 
 @router.post("/{conversation_id}/messages", response_model=MessageOut, status_code=status.HTTP_201_CREATED)
-async def send_employee_message(conversation_id: str, body: EmployeeMessageIn, ctx: Ctx, db: DB):
+async def send_employee_message(conversation_id: str, body: EmployeeMessageIn, ctx: ConversationReplierCtx, db: DB):
     """Staff reply (or internal note). Delivered to the widget over SSE."""
     conv = await get_conversation_or_404(db, conversation_id)
     return await add_message(

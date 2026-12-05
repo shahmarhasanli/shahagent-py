@@ -4,7 +4,8 @@ from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
 
-from app.core.deps import DB, AdminCtx
+from app.core.deps import DB
+from app.features.workspaces.dependencies import MembersManagerCtx
 from app.features.workspaces.models import Membership, Role, User
 from app.features.workspaces.schemas import MemberOut
 from app.security import hash_password
@@ -20,7 +21,7 @@ class MemberIn(BaseModel):
 
 
 @router.post("/members", response_model=MemberOut, status_code=status.HTTP_201_CREATED)
-async def add_member(body: MemberIn, ctx: AdminCtx, db: DB):
+async def add_member(body: MemberIn, ctx: MembersManagerCtx, db: DB):
     """Add a teammate. Existing users are attached; new ones are created with the given password."""
     email = body.email.lower()
     user = await db.scalar(select(User).where(User.email == email))

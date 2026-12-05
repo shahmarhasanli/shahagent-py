@@ -19,7 +19,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import ColumnElement, and_, delete, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.features.roles.models import AccessGrant, MemberRole, SubjectType, WorkspaceRole
+from app.features.roles.models import AccessGrant, BaseRolePermissions, MemberRole, SubjectType, WorkspaceRole
 from app.features.workspaces.models import Membership, Role
 
 
@@ -34,21 +34,51 @@ class Permission:
 PERMISSIONS: dict[str, Permission] = {
     p.code: p
     for p in (
+        Permission("conversations.read"),  # inbox: conversations, messages, live updates, AI runs
+        Permission("conversations.reply"),  # reply, notes, status, AI mute, new conversations, reply now
+        Permission("contacts.read"),
+        Permission("contacts.manage"),  # create, edit, delete contacts
+        Permission("knowledge.read"),  # documents, search, search log, quality checks
         Permission("knowledge.manage"),  # add, edit, delete and restrict knowledge documents
-        Permission("roles.manage", assignable=False),  # create roles and assign them
+        Permission("ai.draft"),  # draft replies with AI, acting as the member
+        Permission("ai.manage"),  # AI settings and which roles may use which AI tools
+        Permission("widgets.manage"),  # create and edit website chat widgets
+        Permission("members.manage", assignable=False),  # add team members
+        Permission("roles.manage", assignable=False),  # create roles, assign them, set agent defaults
     )
 }
+
+# What agents can do unless the workspace changes it (PUT /roles/base/agent): what they could do
+# before permissions existed, plus drafting with AI.
+DEFAULT_AGENT_PERMISSIONS = frozenset(
+    {
+        "conversations.read",
+        "conversations.reply",
+        "contacts.read",
+        "contacts.manage",
+        "knowledge.read",
+        "ai.draft",
+    }
+)
 
 BASE_ROLE_PERMISSIONS: dict[Role, frozenset[str]] = {
     Role.owner: frozenset(PERMISSIONS),
     Role.admin: frozenset(PERMISSIONS),
-    Role.agent: frozenset(),
+    Role.agent: DEFAULT_AGENT_PERMISSIONS,
 }
 
 
-def effective_permissions(base_role: Role, custom_role_permissions: list[list[str]] | None = None) -> frozenset[str]:
-    """Base role permissions plus the assignable permissions of the member's custom roles."""
-    granted = set(BASE_ROLE_PERMISSIONS.get(base_role, frozenset()))
+def effective_permissions(
+    base_role: Role,
+    custom_role_permissions: list[list[str]] | None = None,
+    agent_base: frozenset[str] | None = None,
+) -> frozenset[str]:
+    """Base role permissions plus the assignable permissions of the member's custom roles.
+    `agent_base`: the workspace's own agent defaults, if it set them."""
+    if base_role == Role.agent and agent_base is not None:
+        granted = set(agent_base)
+    else:
+        granted = set(BASE_ROLE_PERMISSIONS.get(base_role, frozenset()))
     for codes in custom_role_permissions or []:
         granted.update(c for c in codes if c in PERMISSIONS and PERMISSIONS[c].assignable)
     return frozenset(granted)
@@ -70,6 +100,14 @@ async def member_custom_roles(db: AsyncSession, user_id: str) -> list[tuple[str,
         .where(MemberRole.user_id == user_id, WorkspaceRole.is_active.is_(True))
     )
     return [(role_id, list(perms or [])) for role_id, perms in rows.all()]
+
+
+async def agent_base_permissions(db: AsyncSession) -> frozenset[str] | None:
+    """The session workspace's agent defaults, or None when it uses DEFAULT_AGENT_PERMISSIONS."""
+    codes = await db.scalar(select(BaseRolePermissions.permissions).where(BaseRolePermissions.role == Role.agent.value))
+    if codes is None:
+        return None
+    return frozenset(c for c in codes if c in PERMISSIONS and PERMISSIONS[c].assignable)
 
 
 async def is_member(db: AsyncSession, tenant_id: str, user_id: str) -> bool:
@@ -110,16 +148,37 @@ class Reader:
 NOBODY = Reader()  # customers and background work: unrestricted items only
 
 
-def grant_exists(resource_type: str, resource_id: ColumnElement, reader: Reader) -> ColumnElement[bool]:
-    """SQL: a grant opens the item `resource_id` to the reader (by user or by one of their roles).
-    Tenant filtering applies to the subquery like to any ORM select."""
+def _granted_to(reader: Reader) -> ColumnElement[bool]:
+    """SQL on AccessGrant: the grant names the reader or one of their (active) custom roles."""
     subject = and_(AccessGrant.subject_type == SubjectType.USER, AccessGrant.subject_id == reader.user_id)
     if reader.role_ids:
         subject = or_(
             subject,
             and_(AccessGrant.subject_type == SubjectType.ROLE, AccessGrant.subject_id.in_(sorted(reader.role_ids))),
         )
-    return exists().where(AccessGrant.resource_type == resource_type, AccessGrant.resource_id == resource_id, subject)
+    return subject
+
+
+def grant_exists(resource_type: str, resource_id: ColumnElement, reader: Reader) -> ColumnElement[bool]:
+    """SQL: a grant opens the item `resource_id` to the reader (by user or by one of their roles).
+    Tenant filtering applies to the subquery like to any ORM select."""
+    return exists().where(
+        AccessGrant.resource_type == resource_type, AccessGrant.resource_id == resource_id, _granted_to(reader)
+    )
+
+
+async def granted_ids(db: AsyncSession, resource_type: str, resource_ids: list[str], reader: Reader) -> set[str]:
+    """Which of `resource_ids` a grant opens to the reader."""
+    if not resource_ids or reader.user_id is None:
+        return set()
+    rows = await db.scalars(
+        select(AccessGrant.resource_id).where(
+            AccessGrant.resource_type == resource_type,
+            AccessGrant.resource_id.in_(resource_ids),
+            _granted_to(reader),
+        )
+    )
+    return set(rows.all())
 
 
 async def grants_for(db: AsyncSession, resource_type: str, resource_id: str) -> tuple[list[str], list[str]]:

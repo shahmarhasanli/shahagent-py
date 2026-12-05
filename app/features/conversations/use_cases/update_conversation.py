@@ -3,8 +3,8 @@
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from app.core.deps import DB, Ctx
-from app.features.conversations.dependencies import get_conversation_or_404
+from app.core.deps import DB
+from app.features.conversations.dependencies import ConversationReplierCtx, get_conversation_or_404
 from app.features.conversations.models import ConversationStatus
 from app.features.conversations.schemas import ConversationOut
 
@@ -20,7 +20,7 @@ class ConversationUpdate(BaseModel):
 
 
 @router.patch("/{conversation_id}", response_model=ConversationOut)
-async def update_conversation(conversation_id: str, body: ConversationUpdate, ctx: Ctx, db: DB):
+async def update_conversation(conversation_id: str, body: ConversationUpdate, ctx: ConversationReplierCtx, db: DB):
     conv = await get_conversation_or_404(db, conversation_id)
     for key, value in body.model_dump(exclude_unset=True).items():
         setattr(conv, key, value)

@@ -19,9 +19,9 @@ from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from app.core.deps import DB, Ctx
+from app.core.deps import DB
 from app.features.knowledge import evals, service
-from app.features.knowledge.dependencies import reader_of
+from app.features.knowledge.dependencies import KnowledgeReaderCtx, reader_of
 
 router = APIRouter()
 
@@ -63,7 +63,7 @@ class EvalRunOut(BaseModel):
 
 
 @router.post("/evals/run", response_model=EvalRunOut)
-async def run_evals(ctx: Ctx, db: DB, body: EvalRunRequest | None = None):
+async def run_evals(ctx: KnowledgeReaderCtx, db: DB, body: EvalRunRequest | None = None):
     body = body or EvalRunRequest()
     top_k = body.top_k or get_settings().knowledge_top_k
     reader = reader_of(ctx)

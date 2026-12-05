@@ -21,3 +21,4 @@ class PageSpec:
     icon: str
     url_path: str
     default: bool = False
+    permission: str | None = None  # hidden from members without it

@@ -3,7 +3,8 @@
 from fastapi import APIRouter, Query
 from sqlalchemy import select
 
-from app.core.deps import DB, Ctx
+from app.core.deps import DB
+from app.features.conversations.dependencies import ConversationReaderCtx
 from app.features.conversations.models import Conversation, ConversationStatus
 from app.features.conversations.schemas import ConversationOut
 
@@ -12,7 +13,7 @@ router = APIRouter()
 
 @router.get("", response_model=list[ConversationOut])
 async def list_conversations(
-    ctx: Ctx,
+    ctx: ConversationReaderCtx,
     db: DB,
     status_filter: ConversationStatus | None = Query(None, alias="status"),
     assigned_to_me: bool = False,

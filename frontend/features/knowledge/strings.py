@@ -19,13 +19,8 @@ STRINGS = {
         "restrict_access": "Restrict access",
         "restrict_access_help": "Only the roles and members chosen below can find and read this document. "
         "The person who added it and knowledge managers (owners, admins) always can.",
-        "access_roles": "Roles",
-        "access_members": "Team members",
-        "access_nobody_else": "Nobody else",
-        "save_access": "Save access",
         "restricted_stays_internal": "Restricted documents stay staff only. Lift the restriction to share it "
         "with the AI for customers.",
-        "inactive": "inactive",
         "search_as": "Search as",
         "search_as_help": "Customer shows only what the AI can use when it answers customers.",
         "audience_staff": "Staff",
@@ -129,13 +124,8 @@ STRINGS = {
         "restrict_access": "Girişi məhdudlaşdır",
         "restrict_access_help": "Bu sənədi yalnız aşağıda seçilən rollar və əməkdaşlar tapıb oxuya bilər. "
         "Sənədi əlavə edən şəxs və bilik menecerləri (sahiblər, adminlər) həmişə oxuya bilər.",
-        "access_roles": "Rollar",
-        "access_members": "Komanda üzvləri",
-        "access_nobody_else": "Başqa heç kim",
-        "save_access": "Girişi yadda saxla",
         "restricted_stays_internal": "Məhdud sənədlər yalnız əməkdaşlar üçün qalır. AI-ın müştərilərlə istifadəsi "
         "üçün əvvəlcə məhdudiyyəti götürün.",
-        "inactive": "deaktiv",
         "search_as": "Kim kimi axtar",
         "search_as_help": "Müştəri seçimi yalnız AI-ın müştərilərə cavab verərkən istifadə edə bildiyini göstərir.",
         "audience_staff": "Əməkdaş",

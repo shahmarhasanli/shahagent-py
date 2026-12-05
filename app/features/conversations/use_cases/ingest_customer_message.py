@@ -6,9 +6,9 @@ Channel integrations (WhatsApp, Telegram, ...) and tests use this path.
 from fastapi import APIRouter, BackgroundTasks, status
 from pydantic import BaseModel, Field
 
-from app.core.deps import DB, Ctx
+from app.core.deps import DB
 from app.features.ai import agent
-from app.features.conversations.dependencies import get_conversation_or_404
+from app.features.conversations.dependencies import ConversationReplierCtx, get_conversation_or_404
 from app.features.conversations.models import SenderType
 from app.features.conversations.schemas import MessageOut
 from app.features.conversations.service import add_message
@@ -25,7 +25,7 @@ class InboundMessageIn(BaseModel):
 
 @router.post("/{conversation_id}/inbound", response_model=MessageOut, status_code=status.HTTP_201_CREATED)
 async def ingest_customer_message(
-    conversation_id: str, body: InboundMessageIn, ctx: Ctx, db: DB, background: BackgroundTasks
+    conversation_id: str, body: InboundMessageIn, ctx: ConversationReplierCtx, db: DB, background: BackgroundTasks
 ):
     """Record a customer message (for channel integrations and testing) and trigger the AI."""
     conv = await get_conversation_or_404(db, conversation_id)

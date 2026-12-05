@@ -17,9 +17,9 @@ from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from app.core.deps import DB, Ctx
+from app.core.deps import DB
 from app.features.knowledge import evals, service
-from app.features.knowledge.dependencies import reader_of
+from app.features.knowledge.dependencies import KnowledgeReaderCtx, reader_of
 
 router = APIRouter()
 
@@ -48,7 +48,7 @@ class TuneOut(BaseModel):
 
 
 @router.post("/evals/tune", response_model=TuneOut)
-async def tune_evals(ctx: Ctx, db: DB, body: TuneRequest | None = None):
+async def tune_evals(ctx: KnowledgeReaderCtx, db: DB, body: TuneRequest | None = None):
     body = body or TuneRequest()
     reader = reader_of(ctx)
     cases = await evals.load_cases(db, reader)

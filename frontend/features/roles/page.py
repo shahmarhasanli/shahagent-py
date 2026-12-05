@@ -1,7 +1,7 @@
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, is_admin
+from core.ui import call, can
 from features.roles import api
 
 
@@ -79,11 +79,40 @@ def _members(admin: bool, roles: list[dict]) -> None:
             right.write(", ".join(names.get(r, "?") for r in member["role_ids"]) or "—")
 
 
+def _agent_defaults(admin: bool, assignable: list[str]) -> None:
+    st.subheader(t("agent_defaults"))
+    st.caption(t("agent_defaults_help"))
+    defaults = call(api.get_agent_defaults)
+    if defaults is None:
+        return
+    if not admin:
+        st.write(", ".join(_perm_label(p) for p in defaults["permissions"]) or "—")
+        return
+    with st.form("agent_defaults"):
+        chosen = st.multiselect(
+            t("role_permissions"),
+            assignable,
+            default=[p for p in defaults["permissions"] if p in assignable],
+            format_func=_perm_label,
+            label_visibility="collapsed",
+        )
+        if not defaults["is_default"]:
+            st.caption(t("agent_defaults_custom"))
+        save, reset = st.columns([1, 4])
+        if save.form_submit_button(t("save"), type="primary"):
+            if call(api.set_agent_defaults, chosen, success=t("saved")):
+                st.rerun()
+        if reset.form_submit_button(t("reset_defaults")):
+            if call(api.set_agent_defaults, reset=True, success=t("saved")):
+                st.rerun()
+
+
 def render() -> None:
     st.title(t("roles"))
     st.caption(t("roles_intro"))
-    admin = is_admin()
+    admin = can("roles.manage")
     permissions = call(api.list_permissions) or []
     assignable = [p["code"] for p in permissions if p["assignable"]]
+    _agent_defaults(admin, assignable)
     roles = _roles(admin, assignable)
     _members(admin, roles)

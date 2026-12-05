@@ -5,6 +5,9 @@ Port of the .NET AiConversationResponder, simplified. Flow per inbound customer 
      answered, or the monthly token budget is spent; otherwise snapshot what the prompt needs
   2. tool loop against the Messages API, holding no DB session (tools open their own)
   3. save (short DB session): record the AiRun; post the reply unless staff took over meanwhile
+
+`draft_reply` is the staff side: it writes a reply for a team member to edit and send, acting as
+that member (their tools and the knowledge they may read), and posts nothing.
 """
 
 import asyncio
@@ -20,7 +23,7 @@ from app.core.events import broker
 from app.core.tenancy import tenant_session
 from app.features.ai.models import AiRun, RunPurpose
 from app.features.ai.service import get_ai_settings, monthly_usage
-from app.features.ai.tools import TOOLS, ToolContext, execute_tool
+from app.features.ai.tools import Actor, ToolContext, blocked_by_rules, execute_tool, tools_for
 from app.features.conversations.models import Message, SenderType
 from app.features.conversations.service import add_message, get_conversation, recent_messages
 from app.features.knowledge.models import RetrievalSource
@@ -56,6 +59,30 @@ person types in a chat window: plain text, no markdown headings or tables.
 - Messages labelled "[Staff]" in the history were written to the customer by a team member. \
 Stay consistent with them and do not repeat what they already said.
 """
+
+DRAFT_SYSTEM_PROMPT = """\
+You help a team member at {business_name} reply to a customer. Write the next message the team \
+member could send to the customer in this conversation. They will read and edit it before sending.
+
+How to work:
+- Base facts about the business only on the knowledge base (search_knowledge_base) or on what is \
+already in the conversation. If the answer isn't there, write a reply that says the team will check \
+and come back, and never invent prices, policies or availability.
+- Some knowledge may be for staff only. Don't copy internal details (costs, salaries, internal \
+procedures) into the reply unless the team member's instruction asks for it.
+- Write in the customer's language, in the voice of the business, short and plain, the way a \
+helpful person types in a chat window: no markdown headings or tables.
+- Answer with the message only: no preamble, no notes to the team member.
+"""
+
+
+class DraftBudgetExceeded(Exception):
+    pass
+
+
+class NothingToDraft(Exception):
+    pass
+
 
 # Per-process lock so one conversation never gets two concurrent replies.
 # With several workers, replace with a Redis lock (see README).
@@ -249,6 +276,59 @@ async def answer_question(tenant_id: str, question: str) -> tuple[str, AiRun]:
     return text, run
 
 
+# ---------- staff drafts ----------
+
+
+def _transcript(history: list[Message]) -> str:
+    """The conversation as plain text for the drafting model (internal notes and system lines left out)."""
+    names = {SenderType.contact: "Customer", SenderType.employee: "Team", SenderType.ai: "AI assistant"}
+    lines = [f"{names[m.sender_type]}: {m.body}" for m in history if not m.is_internal and m.sender_type in names]
+    return "\n\n".join(lines)
+
+
+async def draft_reply(
+    tenant_id: str, conversation_id: str, actor: Actor, instruction: str | None = None
+) -> tuple[str, AiRun, dict[str, str]]:
+    """A reply for `actor` to edit and send. Posts nothing; records the run (purpose draft) against
+    the workspace's token budget. Returns (draft, run, sources: document id -> title)."""
+    s = get_settings()
+    async with tenant_session(tenant_id) as db:
+        conversation = await get_conversation(db, conversation_id)
+        if conversation is None:
+            raise NothingToDraft("Conversation not found")
+        ai = await get_ai_settings(db, tenant_id)
+        if (await monthly_usage(db, ai)).exceeded:
+            raise DraftBudgetExceeded
+        transcript = _transcript(await recent_messages(db, conversation_id, s.ai_history_messages))
+        instruction = (instruction or "").strip()
+        if not transcript and not instruction:
+            raise NothingToDraft("The conversation has no messages yet; add an instruction to draft one.")
+        tenant = await db.get(Tenant, tenant_id)
+        stable = DRAFT_SYSTEM_PROMPT.format(business_name=tenant.name if tenant else "the business")
+        if ai.system_prompt.strip():
+            stable += f"\nInstructions from the business:\n{ai.system_prompt.strip()}\n"
+        prompt = f"<conversation>\n{transcript or '(no messages yet)'}\n</conversation>"
+        if instruction:
+            prompt += f"\n<instruction_from_team_member>\n{instruction}\n</instruction_from_team_member>"
+        prompt += "\nWrite the next message to the customer."
+        prepared = Prepared(
+            model=ai.model or s.ai_model,
+            effort=ai.effort or s.ai_effort,
+            system=[{"type": "text", "text": stable}],
+            messages=[{"role": "user", "content": prompt}],
+            contact_id=conversation.contact_id,
+        )
+        blocked = await blocked_by_rules(db, actor)
+    run, text, ctx = await _run_claude(tenant_id, conversation_id, prepared, actor=actor, blocked=blocked)
+    run.purpose = RunPurpose.DRAFT
+    run.acting_user_id = actor.user_id
+    async with tenant_session(tenant_id) as db:
+        db.add(run)
+        await db.commit()
+        await db.refresh(run)
+    return text, run, ctx.sources
+
+
 async def _run_claude(
     tenant_id: str,
     conversation_id: str | None,
@@ -256,12 +336,22 @@ async def _run_claude(
     *,
     tool_names: tuple[str, ...] | None = None,
     search_source: str = RetrievalSource.AI,
+    actor: Actor | None = None,
+    blocked: frozenset[str] = frozenset(),
 ) -> tuple[AiRun, str, ToolContext]:
+    """`actor`: the staff member a staff run acts for; None for customer runs. `blocked`: tools the
+    workspace's rules keep from that member."""
     s = get_settings()
+    offered = tools_for(actor, tool_names, blocked)
     ctx = ToolContext(
-        tenant_id=tenant_id, conversation_id=conversation_id, contact_id=p.contact_id, search_source=search_source
+        tenant_id=tenant_id,
+        conversation_id=conversation_id,
+        contact_id=p.contact_id,
+        search_source=search_source,
+        actor=actor,
+        allowed=frozenset(t.name for t in offered),
     )
-    tools = [t.definition() for name, t in TOOLS.items() if tool_names is None or name in tool_names]
+    tools = [t.definition() for t in offered]
     run = _new_run(tenant_id, conversation_id, p.model, "running")
     messages = p.messages
     extra: dict = {"betas": [FALLBACK_BETA], "fallbacks": "default"} if s.ai_refusal_fallback else {}

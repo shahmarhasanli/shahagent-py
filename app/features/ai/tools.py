@@ -13,6 +13,11 @@ Failures reach the model as structured JSON (`ToolError.payload`): an `error_cat
 where useful, a `customer_message` it can pass on. A query with no matches is a normal result,
 not an error.
 
+Who may use a tool: each Tool lists its `audiences` (customer runs, staff runs) and the
+`permissions` a staff member needs. A staff run (a draft) acts as that member (`ToolContext.actor`):
+it is offered only the tools they may use, and the `tool_access` hook refuses any other call, so
+the rule doesn't depend on what the model sends.
+
 Rules that must always hold are enforced in code by PRE_TOOL_HOOKS, which run before every tool.
 They can block a call (raise ToolError) or redirect it (return a result instead of running the
 tool), e.g. sending an over-limit refund to a human. Do not rely on the system prompt for these.
@@ -31,11 +36,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.tenancy import tenant_session
+from app.features.ai.models import AiToolRule
 from app.features.contacts.models import Contact
 from app.features.conversations.models import Conversation, ConversationStatus, Message, SenderType
 from app.features.conversations.service import add_message
 from app.features.knowledge import service as knowledge
 from app.features.knowledge.models import RetrievalSource
+from app.features.roles.models import ResourceType
+from app.features.roles.service import Reader, granted_ids
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +60,27 @@ EVENT_REFUND_REQUESTED = "refund_requested"
 EVENT_HANDOFF = "handoff"
 
 
+CUSTOMER = "customer"  # runs answering a customer (widget, channels): nobody's staff rights
+STAFF = "staff"  # runs a staff member started (drafts): act as that member
+
+
+@dataclass(frozen=True)
+class Actor:
+    """The staff member a run acts for. Taken from the request's TenantContext, never from the
+    conversation or the model."""
+
+    user_id: str
+    permissions: frozenset[str]
+    role_ids: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_ctx(cls, ctx) -> "Actor":
+        return cls(user_id=ctx.user.id, permissions=ctx.permissions, role_ids=ctx.role_ids)
+
+    def reader(self) -> Reader:
+        return Reader(user_id=self.user_id, role_ids=self.role_ids, can_manage="knowledge.manage" in self.permissions)
+
+
 @dataclass
 class ToolContext:
     tenant_id: str
@@ -60,6 +89,13 @@ class ToolContext:
     handed_off: bool = False
     search_source: str = RetrievalSource.AI  # evaluation runs search as RetrievalSource.EVAL (not logged)
     log: list[dict] = field(default_factory=list)
+    actor: Actor | None = None  # None: a customer run
+    allowed: frozenset[str] = frozenset()  # tool names this run may call (set by the agent)
+    sources: dict[str, str] = field(default_factory=dict)  # knowledge document id -> title, found by this run
+
+    @property
+    def audience(self) -> str:
+        return CUSTOMER if self.actor is None else STAFF
 
 
 Handler = Callable[[ToolContext, dict], Awaitable[str]]
@@ -71,6 +107,13 @@ class Tool:
     description: str
     input_schema: dict
     handler: Handler
+    audiences: frozenset[str] = frozenset({CUSTOMER})
+    permissions: tuple[str, ...] = ()  # all needed by a staff member (staff runs only)
+
+    def usable_by(self, actor: Actor | None) -> bool:
+        if actor is None:
+            return CUSTOMER in self.audiences
+        return STAFF in self.audiences and all(p in actor.permissions for p in self.permissions)
 
     def definition(self) -> dict:
         return {"name": self.name, "description": self.description, "input_schema": self.input_schema, "strict": True}
@@ -194,10 +237,23 @@ async def _search_knowledge_base(ctx: ToolContext, args: dict) -> str:
     if not queries:
         raise ToolError(ToolError.VALIDATION, "queries must contain at least one non-empty question")
     async with tenant_session(ctx.tenant_id) as db:
-        # Customers only ever get answers from customer-safe and public documents.
-        hits = await knowledge.search(
-            db, queries, audience="customer", source=ctx.search_source, conversation_id=ctx.conversation_id
-        )
+        if ctx.actor is None:
+            # Customers only ever get answers from customer-safe and public documents.
+            hits = await knowledge.search(
+                db, queries, audience="customer", source=ctx.search_source, conversation_id=ctx.conversation_id
+            )
+        else:
+            # A staff run reads what that member may read, internal and restricted documents included.
+            hits = await knowledge.search(
+                db,
+                queries,
+                audience="staff",
+                source=ctx.search_source,
+                conversation_id=ctx.conversation_id,
+                reader=ctx.actor.reader(),
+            )
+    for h in hits:
+        ctx.sources.setdefault(h["document_id"], h["document_title"])
     if not hits:
         return "No matching knowledge base entries. Do not guess; say you are not sure or offer a human."
     return json.dumps([_kb_hit(h) for h in hits], ensure_ascii=False)
@@ -211,6 +267,50 @@ def _kb_hit(hit: dict) -> dict:
         start, end = hit["page_start"], hit["page_end"] or hit["page_start"]
         out["pages"] = str(start) if start == end else f"{start}-{end}"
     return out
+
+
+_HISTORY_CONVERSATIONS = 5
+_HISTORY_MESSAGES = 6
+
+
+async def _get_customer_history(ctx: ToolContext, args: dict) -> str:
+    """The customer's earlier conversations in this workspace (staff runs only)."""
+    if ctx.contact_id is None:
+        return "This conversation has no linked contact, so there is no earlier history."
+    async with tenant_session(ctx.tenant_id) as db:
+        convs = (
+            await db.scalars(
+                select(Conversation)
+                .where(Conversation.contact_id == ctx.contact_id, Conversation.id != ctx.conversation_id)
+                .order_by(Conversation.created_at.desc())
+                .limit(_HISTORY_CONVERSATIONS)
+            )
+        ).all()
+        out = []
+        for conv in convs:
+            messages = (
+                await db.scalars(
+                    select(Message)
+                    .where(
+                        Message.conversation_id == conv.id,
+                        Message.is_internal.is_(False),
+                        Message.sender_type != SenderType.system,
+                    )
+                    .order_by(Message.created_at.desc())
+                    .limit(_HISTORY_MESSAGES)
+                )
+            ).all()
+            out.append(
+                {
+                    "title": conv.title,
+                    "status": conv.status.value,
+                    "started": conv.created_at.date().isoformat(),
+                    "last_messages": [{"from": m.sender_type.value, "text": m.body[:500]} for m in reversed(messages)],
+                }
+            )
+    if not out:
+        return "No earlier conversations with this customer."
+    return json.dumps(out, ensure_ascii=False)
 
 
 async def _update_contact_details(ctx: ToolContext, args: dict) -> str:
@@ -423,7 +523,15 @@ async def refund_limit(ctx: ToolContext, name: str, args: dict) -> str | None:
     )
 
 
-PRE_TOOL_HOOKS: list[PreToolHook] = [require_verified_customer, refund_limit]
+async def tool_access(ctx: ToolContext, name: str, args: dict) -> str | None:
+    """A run may only call the tools it was offered: for a staff run, those the member may use."""
+    if name not in ctx.allowed:
+        who = "this team member" if ctx.actor is not None else "this conversation"
+        raise ToolError(ToolError.PERMISSION, f"{name} is not available to {who}.")
+    return None
+
+
+PRE_TOOL_HOOKS: list[PreToolHook] = [tool_access, require_verified_customer, refund_limit]
 
 
 # ---------- registry ----------
@@ -452,6 +560,18 @@ TOOLS: dict[str, Tool] = {
                 }
             ),
             _search_knowledge_base,
+            audiences=frozenset({CUSTOMER, STAFF}),
+            permissions=("knowledge.read",),
+        ),
+        Tool(
+            "get_customer_history",
+            "Look up this customer's earlier conversations with the business (title, status, start date and "
+            "the last messages of each). Use it when earlier contact may matter for the reply, e.g. a follow-up "
+            "on an order or appointment.",
+            _schema({}),
+            _get_customer_history,
+            audiences=frozenset({STAFF}),
+            permissions=("contacts.read", "conversations.read"),
         ),
         Tool(
             "update_contact_details",
@@ -544,6 +664,30 @@ async def _run_handler(tool: Tool, ctx: ToolContext, args: dict) -> str:
             "Temporary problem reaching our records. You may try once more; if it fails again, hand off to a human.",
             retryable=True,
         ) from e
+
+
+def tools_for(
+    actor: Actor | None, names: tuple[str, ...] | None = None, blocked: frozenset[str] = frozenset()
+) -> list[Tool]:
+    """The tools a run may use: customer tools, or the staff tools the member holds the permissions
+    for, minus `blocked` (the workspace's tool rules). `names` narrows it further (evaluations use
+    the knowledge tool only)."""
+    return [
+        t for t in TOOLS.values() if t.usable_by(actor) and t.name not in blocked and (names is None or t.name in names)
+    ]
+
+
+async def blocked_by_rules(db: AsyncSession, actor: Actor) -> frozenset[str]:
+    """Staff tools the workspace restricted and didn't open to this member (by name or through an
+    active custom role). Holders of ai.manage are never blocked. Customer runs have no member, so
+    rules don't apply to them."""
+    if "ai.manage" in actor.permissions:
+        return frozenset()
+    restricted = list((await db.scalars(select(AiToolRule.tool_name).where(AiToolRule.restricted.is_(True)))).all())
+    if not restricted:
+        return frozenset()
+    reader = Reader(user_id=actor.user_id, role_ids=actor.role_ids)
+    return frozenset(restricted) - await granted_ids(db, ResourceType.AI_TOOL, restricted, reader)
 
 
 async def execute_tool(ctx: ToolContext, name: str, args: object) -> tuple[str, bool]:

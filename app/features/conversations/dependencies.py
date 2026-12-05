@@ -1,8 +1,12 @@
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.deps import requires
 from app.features.conversations.models import Conversation
 from app.features.conversations.service import get_conversation
+
+ConversationReaderCtx = requires("conversations.read")
+ConversationReplierCtx = requires("conversations.reply")
 
 
 async def get_conversation_or_404(db: AsyncSession, conversation_id: str) -> Conversation:
