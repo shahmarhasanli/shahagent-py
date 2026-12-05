@@ -38,5 +38,9 @@ def ai_reply_now(conversation_id: str) -> dict | None:
     return api.post(f"/ai/conversations/{conversation_id}/reply")
 
 
+def decide_refund(run_id: str, approve: bool, note: str | None) -> dict:
+    return api.post(f"/ai/runs/{run_id}/approval", json={"approve": approve, "note": note or None})
+
+
 def list_ai_runs(conversation_id: str) -> list[dict]:
     return api.get(f"/ai/conversations/{conversation_id}/runs")

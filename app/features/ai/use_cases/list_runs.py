@@ -17,6 +17,7 @@ class AiRunOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
+    provider: str | None  # null on runs from before providers were recorded
     model: str
     status: str
     input_tokens: int

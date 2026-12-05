@@ -3,8 +3,13 @@
 Port of the .NET AiConversationResponder, simplified. Flow per inbound customer message:
   1. prepare (short DB session): skip if AI is off/muted, the latest customer turn is already
      answered, or the monthly token budget is spent; otherwise snapshot what the prompt needs
-  2. tool loop against the Messages API, holding no DB session (tools open their own)
+  2. tool loop (the LangGraph graph in graph.py, models through llm.py), holding no DB session
+     (tools open their own)
   3. save (short DB session): record the AiRun; post the reply unless staff took over meanwhile
+
+A refund above the AI limit pauses a customer reply (graph.py, `approval`): the holding reply is
+posted, the run is saved as `awaiting_approval` with its graph state (checkpoints.py), and
+`decide_refund` resumes it when a team member approves or declines.
 
 `draft_reply` is the staff side: it writes a reply for a team member to edit and send, acting as
 that member (their tools and the knowledge they may read), and posts nothing.
@@ -14,24 +19,35 @@ import asyncio
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-import anthropic
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from sqlalchemy import update
 
 from app.config import get_settings
 from app.core.events import broker
 from app.core.tenancy import tenant_session
+from app.db import new_id
+from app.features.ai import llm
+from app.features.ai.checkpoints import TenantCheckpointer
+from app.features.ai.graph import AgentRun, resume_agent, run_agent
 from app.features.ai.models import AiRun, RunPurpose
-from app.features.ai.service import get_ai_settings, monthly_usage
-from app.features.ai.tools import Actor, ToolContext, blocked_by_rules, execute_tool, tools_for
+from app.features.ai.service import get_ai_settings, monthly_usage, workspace_model
+from app.features.ai.tools import (
+    EVENT_REFUND_APPROVAL,
+    EVENT_REFUND_DECIDED,
+    Actor,
+    ToolContext,
+    blocked_by_rules,
+    execute_tool,
+    tools_for,
+)
 from app.features.conversations.models import Message, SenderType
 from app.features.conversations.service import add_message, get_conversation, recent_messages
 from app.features.knowledge.models import RetrievalSource
 from app.features.workspaces.models import Tenant
 
 log = logging.getLogger(__name__)
-
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 BASE_SYSTEM_PROMPT = """\
 You are {assistant_name}, the customer-facing assistant for {business_name}. You chat with \
@@ -58,6 +74,8 @@ and tell the customer in your own words (use customer_message when given).
 person types in a chat window: plain text, no markdown headings or tables.
 - Messages labelled "[Staff]" in the history were written to the customer by a team member. \
 Stay consistent with them and do not repeat what they already said.
+- A <staff_decision> message comes from the team, not the customer: tell the customer the outcome it \
+gives, in their language.
 """
 
 DRAFT_SYSTEM_PROMPT = """\
@@ -84,29 +102,30 @@ class NothingToDraft(Exception):
     pass
 
 
+class ApprovalNotFound(Exception):
+    pass
+
+
+class ApprovalNotPending(Exception):
+    """Already decided, expired, or not a run waiting for approval."""
+
+
+APPROVAL_STATUS = "awaiting_approval"
+
+
 # Per-process lock so one conversation never gets two concurrent replies.
 # With several workers, replace with a Redis lock (see README).
 _locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-_client: anthropic.AsyncAnthropic | None = None
-
-
-def get_client() -> anthropic.AsyncAnthropic:
-    global _client
-    if _client is None:
-        key = get_settings().anthropic_api_key
-        # With no key in settings, the SDK resolves credentials itself (env vars, `ant auth login` profile).
-        _client = anthropic.AsyncAnthropic(api_key=key) if key else anthropic.AsyncAnthropic()
-    return _client
 
 
 @dataclass
 class Prepared:
-    """Everything the Claude loop needs, copied out of the DB so no session stays open."""
+    """Everything the model loop needs, copied out of the DB so no session stays open."""
 
-    model: str
+    model: str  # "provider:model" or a bare model id for AI_PROVIDER
     effort: str
-    system: list[dict]
-    messages: list[dict]
+    system: list[str]  # stable part first, so it caches
+    messages: list[dict]  # {"role": "user" | "assistant", "content": str}
     contact_id: str | None
 
 
@@ -118,7 +137,7 @@ def build_system_prompt(
     contact_details: dict,
     memory: str | None,
     instruction_override: str | None,
-) -> list[dict]:
+) -> list[str]:
     """Stable part first (cache-friendly), then per-conversation context."""
     stable = BASE_SYSTEM_PROMPT.format(assistant_name=assistant_name, business_name=business_name)
     if business_prompt.strip():
@@ -133,7 +152,7 @@ def build_system_prompt(
         context_lines.append("Facts you saved earlier in this conversation:\n" + memory)
     if instruction_override:
         context_lines.append("Extra instructions for this conversation:\n" + instruction_override)
-    return [{"type": "text", "text": stable}, {"type": "text", "text": "\n".join(context_lines)}]
+    return [stable, "\n".join(context_lines)]
 
 
 def history_to_messages(history: list[Message]) -> list[dict]:
@@ -159,15 +178,14 @@ def history_to_messages(history: list[Message]) -> list[dict]:
     return turns
 
 
-def _text_of(content) -> str:
-    return "\n".join(b.text for b in content if getattr(b, "type", None) == "text").strip()
-
-
 def _new_run(tenant_id: str, conversation_id: str | None, model: str, status: str, error: str | None = None) -> AiRun:
+    ref = llm.ModelRef.parse(model)
     return AiRun(
+        id=new_id(),  # known before the run starts: a paused run's graph state is saved under it
         tenant_id=tenant_id,
         conversation_id=conversation_id,
-        model=model,
+        provider=ref.provider,
+        model=ref.model,
         status=status,
         error=error,
         input_tokens=0,
@@ -185,7 +203,8 @@ async def respond(tenant_id: str, conversation_id: str) -> Message | None:
             if prepared is None:
                 return None
             broker.publish(f"conv:{conversation_id}", "typing", {"active": True})
-            run, reply_text, ctx = await _run_claude(tenant_id, conversation_id, prepared)
+            approvals = get_settings().ai_refund_approvals
+            run, reply_text, ctx = await _run_model(tenant_id, conversation_id, prepared, approvals=approvals)
             return await _save(tenant_id, conversation_id, run, reply_text, ctx)
         finally:
             broker.publish(f"conv:{conversation_id}", "typing", {"active": False})
@@ -209,7 +228,7 @@ async def _prepare(tenant_id: str, conversation_id: str) -> Prepared | None:
         if not messages:
             return None
 
-        model = ai.model or s.ai_model
+        model = workspace_model(ai)
         usage = await monthly_usage(db, ai)
         if usage.exceeded:
             db.add(_new_run(tenant_id, conversation_id, model, "budget_exceeded", "Monthly AI token limit reached"))
@@ -256,7 +275,7 @@ async def answer_question(tenant_id: str, question: str) -> tuple[str, AiRun]:
         ai = await get_ai_settings(db, tenant_id)
         tenant = await db.get(Tenant, tenant_id)
         prepared = Prepared(
-            model=ai.model or s.ai_model,
+            model=workspace_model(ai),
             effort=ai.effort or s.ai_effort,
             system=build_system_prompt(
                 assistant_name=ai.assistant_name,
@@ -269,7 +288,7 @@ async def answer_question(tenant_id: str, question: str) -> tuple[str, AiRun]:
             messages=[{"role": "user", "content": question}],
             contact_id=None,
         )
-    run, text, _ = await _run_claude(
+    run, text, _ = await _run_model(
         tenant_id, None, prepared, tool_names=("search_knowledge_base",), search_source=RetrievalSource.EVAL
     )
     run.purpose = RunPurpose.KNOWLEDGE_EVAL
@@ -312,14 +331,14 @@ async def draft_reply(
             prompt += f"\n<instruction_from_team_member>\n{instruction}\n</instruction_from_team_member>"
         prompt += "\nWrite the next message to the customer."
         prepared = Prepared(
-            model=ai.model or s.ai_model,
+            model=workspace_model(ai),
             effort=ai.effort or s.ai_effort,
-            system=[{"type": "text", "text": stable}],
+            system=[stable],
             messages=[{"role": "user", "content": prompt}],
             contact_id=conversation.contact_id,
         )
         blocked = await blocked_by_rules(db, actor)
-    run, text, ctx = await _run_claude(tenant_id, conversation_id, prepared, actor=actor, blocked=blocked)
+    run, text, ctx = await _run_model(tenant_id, conversation_id, prepared, actor=actor, blocked=blocked)
     run.purpose = RunPurpose.DRAFT
     run.acting_user_id = actor.user_id
     async with tenant_session(tenant_id) as db:
@@ -329,7 +348,11 @@ async def draft_reply(
     return text, run, ctx.sources
 
 
-async def _run_claude(
+def to_messages(turns: list[dict]) -> list[BaseMessage]:
+    return [HumanMessage(t["content"]) if t["role"] == "user" else AIMessage(t["content"]) for t in turns]
+
+
+async def _run_model(
     tenant_id: str,
     conversation_id: str | None,
     p: Prepared,
@@ -338,9 +361,11 @@ async def _run_claude(
     search_source: str = RetrievalSource.AI,
     actor: Actor | None = None,
     blocked: frozenset[str] = frozenset(),
+    approvals: bool = False,
 ) -> tuple[AiRun, str, ToolContext]:
     """`actor`: the staff member a staff run acts for; None for customer runs. `blocked`: tools the
-    workspace's rules keep from that member."""
+    workspace's rules keep from that member. `approvals`: the run may pause for staff approval
+    (its state is checkpointed under `run:<run id>`)."""
     s = get_settings()
     offered = tools_for(actor, tool_names, blocked)
     ctx = ToolContext(
@@ -350,66 +375,76 @@ async def _run_claude(
         search_source=search_source,
         actor=actor,
         allowed=frozenset(t.name for t in offered),
+        approvals=approvals,
     )
-    tools = [t.definition() for t in offered]
     run = _new_run(tenant_id, conversation_id, p.model, "running")
-    messages = p.messages
-    extra: dict = {"betas": [FALLBACK_BETA], "fallbacks": "default"} if s.ai_refusal_fallback else {}
+    ref = llm.ModelRef.parse(p.model)
+    agent_run = AgentRun(
+        tools=ctx,
+        ref=ref,
+        definitions=[t.definition() for t in offered],
+        effort=p.effort,
+        max_tokens=s.ai_max_tokens,
+        max_calls=s.ai_max_tool_iterations,
+        refusal_fallback=s.ai_refusal_fallback,
+    )
+    checkpointer = TenantCheckpointer(tenant_id) if approvals else None
+    thread_id = f"run:{run.id}"
     reply_text = ""
     try:
-        for _ in range(s.ai_max_tool_iterations):
-            response = await get_client().beta.messages.create(
-                model=p.model,
-                max_tokens=s.ai_max_tokens,
-                system=p.system,
-                messages=messages,
-                tools=tools,
-                output_config={"effort": p.effort},
-                cache_control={"type": "ephemeral"},
-                **extra,
-            )
-            usage = response.usage
-            run.input_tokens += usage.input_tokens or 0
-            run.output_tokens += usage.output_tokens or 0
-            run.cache_read_tokens += getattr(usage, "cache_read_input_tokens", 0) or 0
-
-            if response.stop_reason == "refusal":
-                details = getattr(response, "stop_details", None)
-                run.status = "refused"
-                run.error = getattr(details, "explanation", None) or "Model declined to answer"
-                break
-            if response.stop_reason == "pause_turn":
-                messages.append({"role": "assistant", "content": response.content})
-                continue
-            tool_uses = [b for b in response.content if b.type == "tool_use"]
-            if response.stop_reason == "tool_use" and tool_uses:
-                messages.append({"role": "assistant", "content": response.content})
-                results = []
-                for block in tool_uses:
-                    text, is_error = await execute_tool(ctx, block.name, block.input)
-                    result = {"type": "tool_result", "tool_use_id": block.id, "content": text}
-                    if is_error:
-                        result["is_error"] = True
-                    results.append(result)
-                messages.append({"role": "user", "content": results})
-                continue
-            # end_turn / max_tokens / stop_sequence
-            reply_text = _text_of(response.content)
-            run.status = "completed"
-            break
-        else:
-            run.status, run.error = "error", "Tool iteration limit reached"
-    except anthropic.APIStatusError as e:
-        log.warning("Claude API error for conversation %s: %s", conversation_id, e)
-        run.status, run.error = "error", f"{e.status_code}: {e.message}"
-    except anthropic.APIConnectionError as e:
-        log.warning("Claude connection error for conversation %s: %s", conversation_id, e)
-        run.status, run.error = "error", "Could not reach the Claude API"
-    except Exception as e:  # e.g. missing credentials (TypeError from the SDK), tool bugs
-        log.exception("AI run failed for conversation %s", conversation_id)
-        run.status, run.error = "error", f"{type(e).__name__}: {e}"
+        system = llm.profile(ref.provider).system_message(p.system)
+        out = await run_agent(
+            agent_run, [system, *to_messages(p.messages)], checkpointer=checkpointer, thread_id=thread_id
+        )
+        reply_text = _finish(run, out, ctx)
+    except Exception as e:  # provider errors, missing credentials, tool bugs
+        _failed(run, e, conversation_id)
+    if checkpointer is not None and run.status != APPROVAL_STATUS:
+        await checkpointer.adelete_thread(thread_id)  # only paused runs keep their state
+    usage = agent_run.usage
+    run.input_tokens, run.output_tokens, run.cache_read_tokens = usage.input, usage.output, usage.cache_read
     run.tool_calls = ctx.log
     return run, reply_text, ctx
+
+
+def _finish(run: AiRun, out: dict, ctx: ToolContext) -> str:
+    """Copy a finished or paused graph result onto the run; returns the reply text."""
+    if out.get("__interrupt__"):
+        run.status, run.error = APPROVAL_STATUS, None
+        ctx.pending_approval = out.get("approval")
+    else:
+        run.status, run.error = out["status"], out.get("error")
+    return out.get("reply", "")
+
+
+def _failed(run: AiRun, e: Exception, conversation_id: str | None) -> None:
+    if llm.is_model_error(e):
+        log.warning("Model error for conversation %s: %s", conversation_id, e)
+    else:
+        log.exception("AI run failed for conversation %s", conversation_id)
+    run.status, run.error = "error", llm.describe(e)
+
+
+async def _post_reply(db, conversation, run: AiRun, reply_text: str, ctx: ToolContext) -> Message | None:
+    if not reply_text:
+        return None
+    if conversation.is_ai_muted and not ctx.handed_off:
+        # Staff took over while the model was generating; their reply wins.
+        run.error = "Reply discarded: staff took over during generation"
+        await db.commit()
+        return None
+    return await add_message(
+        db, conversation, sender_type=SenderType.ai, body=reply_text, meta={"ai_run_id": run.id, "model": run.model}
+    )
+
+
+def _approval_note(run: AiRun, refund: dict) -> str:
+    return (
+        f"Refund waiting for approval: {refund['amount']:.2f} {refund['currency']}. "
+        f"Reference: {refund['reference'] or '-'}. Reason: {refund['reason']}. "
+        "The AI told the customer a colleague is reviewing it. Approve or decline it here; the AI then "
+        "tells the customer."
+    )
 
 
 async def _save(tenant_id: str, conversation_id: str, run: AiRun, reply_text: str, ctx: ToolContext) -> Message | None:
@@ -422,16 +457,130 @@ async def _save(tenant_id: str, conversation_id: str, run: AiRun, reply_text: st
     async with tenant_session(tenant_id) as db:
         db.add(run)
         await db.commit()
-        if not reply_text:
-            return None
         conversation = await get_conversation(db, conversation_id)
         if conversation is None:
             return None
-        if conversation.is_ai_muted and not ctx.handed_off:
-            # Staff took over while Claude was generating; their reply wins.
-            run.error = "Reply discarded: staff took over during generation"
+        if run.status == APPROVAL_STATUS and ctx.pending_approval:
+            refund = ctx.pending_approval
+            await add_message(
+                db,
+                conversation,
+                sender_type=SenderType.system,
+                body=_approval_note(run, refund),
+                is_internal=True,
+                meta={"event": EVENT_REFUND_APPROVAL, "run_id": run.id, **refund},
+            )
+        return await _post_reply(db, conversation, run, reply_text, ctx)
+
+
+# ---------- staff decisions on paused runs ----------
+
+
+async def decide_refund(
+    tenant_id: str, run_id: str, *, approve: bool, note: str | None, by_user_id: str, by_name: str
+) -> tuple[AiRun, Message | None]:
+    """Resume a run paused for refund approval with a team member's decision. Approved: the refund
+    is filed. Either way the AI tells the customer. A decision after AI_APPROVAL_TTL_HOURS hands
+    the conversation to a human instead and raises ApprovalNotPending."""
+    s = get_settings()
+    async with tenant_session(tenant_id) as db:
+        run = await db.get(AiRun, run_id)
+        if run is None or run.conversation_id is None:
+            raise ApprovalNotFound
+        conversation_id = run.conversation_id
+
+    async with _locks[conversation_id]:
+        async with tenant_session(tenant_id) as db:
+            # Claim the run, so a second decision (another tab, another member) gets a 409.
+            claimed = await db.execute(
+                update(AiRun).where(AiRun.id == run_id, AiRun.status == APPROVAL_STATUS).values(status="resuming")
+            )
             await db.commit()
-            return None
-        return await add_message(
-            db, conversation, sender_type=SenderType.ai, body=reply_text, meta={"ai_run_id": run.id, "model": run.model}
+            if claimed.rowcount == 0:
+                raise ApprovalNotPending("This refund was already decided.")
+            run = await db.get(AiRun, run_id)
+            conversation = await get_conversation(db, conversation_id)
+            ai = await get_ai_settings(db, tenant_id)
+            effort = ai.effort or s.ai_effort
+            expired = run.created_at < datetime.now(UTC) - timedelta(hours=s.ai_approval_ttl_hours)
+            contact_id = conversation.contact_id if conversation else None
+
+        ctx = ToolContext(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            contact_id=contact_id,
+            log=list(run.tool_calls or []),
+            allowed=frozenset(t.name for t in tools_for(None, None, frozenset())),
+            approvals=True,
         )
+        checkpointer = TenantCheckpointer(tenant_id)
+        thread_id = f"run:{run_id}"
+        if expired:
+            await execute_tool(
+                ctx,
+                "handoff_to_human",
+                {"reason": f"A refund waited more than {s.ai_approval_ttl_hours} hours for approval."},
+            )
+            await checkpointer.adelete_thread(thread_id)
+            async with tenant_session(tenant_id) as db:
+                run = await db.get(AiRun, run_id)
+                run.status, run.error, run.tool_calls = "approval_expired", "Approval not decided in time", ctx.log
+                await db.commit()
+                await add_message(
+                    db,
+                    await get_conversation(db, conversation_id),
+                    sender_type=SenderType.system,
+                    body=f"Refund approval expired after {s.ai_approval_ttl_hours} hours; a team member takes over.",
+                    is_internal=True,
+                    meta={"event": EVENT_REFUND_DECIDED, "run_id": run_id, "approved": None, "by": by_user_id},
+                )
+            raise ApprovalNotPending("The approval expired, so the conversation was handed to a team member.")
+
+        async with tenant_session(tenant_id) as db:
+            conversation = await get_conversation(db, conversation_id)
+            outcome = "approved" if approve else "declined"
+            body = f"Refund {outcome} by {by_name}." + (f" Note: {note}" if note else "")
+            await add_message(
+                db,
+                conversation,
+                sender_type=SenderType.system,
+                body=body,
+                is_internal=True,
+                meta={"event": EVENT_REFUND_DECIDED, "run_id": run_id, "approved": approve, "by": by_user_id},
+            )
+
+        ref = llm.ModelRef(run.provider or s.ai_provider, run.model)
+        agent_run = AgentRun(
+            tools=ctx,
+            ref=ref,
+            definitions=[t.definition() for t in tools_for(None, None, frozenset())],
+            effort=effort,
+            max_tokens=s.ai_max_tokens,
+            max_calls=s.ai_max_tool_iterations,
+            refusal_fallback=s.ai_refusal_fallback,
+        )
+        broker.publish(f"conv:{conversation_id}", "typing", {"active": True})
+        try:
+            decision = {"approve": approve, "note": note, "by": by_name}
+            out = await resume_agent(agent_run, decision, checkpointer=checkpointer, thread_id=thread_id)
+            reply_text = _finish(run, out, ctx)
+        except Exception as e:
+            _failed(run, e, conversation_id)
+            reply_text = ""
+        finally:
+            broker.publish(f"conv:{conversation_id}", "typing", {"active": False})
+        if run.status != APPROVAL_STATUS:
+            await checkpointer.adelete_thread(thread_id)
+
+        async with tenant_session(tenant_id) as db:
+            saved = await db.get(AiRun, run_id)
+            saved.status, saved.error = run.status, run.error
+            saved.input_tokens += agent_run.usage.input
+            saved.output_tokens += agent_run.usage.output
+            saved.cache_read_tokens += agent_run.usage.cache_read
+            saved.tool_calls = ctx.log
+            await db.commit()
+            conversation = await get_conversation(db, conversation_id)
+            message = await _post_reply(db, conversation, saved, reply_text, ctx) if conversation else None
+            await db.refresh(saved)
+            return saved, message

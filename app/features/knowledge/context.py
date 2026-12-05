@@ -14,8 +14,11 @@ run a few at a time. Tokens count against the workspace's monthly AI budget (pur
 Turned on per workspace (`PATCH /api/knowledge/settings`). Contexts are kept with the chunks and
 reused when a document is reindexed, as long as the chunk and the model are unchanged.
 
+Live calls go through the model layer (app/features/ai/llm.py), so the context model may be any
+provider's ("openai:..."); prompt caching applies where the provider supports it.
+
 Large documents (KNOWLEDGE_CONTEXT_BATCH_MIN_CHUNKS new contexts or more) go through the Message
-Batches API instead: half the price and no load on the live rate limits, but it takes minutes to an
+Batches API instead, when the context model is Claude's: half the price and no load on the live rate limits, but it takes minutes to an
 hour. ingestion.py indexes the document without context meanwhile and re-indexes it with the
 batch's results (`submit_batch`, `batch_ended`, `collect_batch`).
 """
@@ -26,9 +29,10 @@ import inspect
 import logging
 from dataclasses import dataclass
 
-import anthropic
+from langchain_core.messages import HumanMessage
 
 from app.config import get_settings
+from app.features.ai import llm
 from app.features.ai import service as ai
 from app.features.ai.models import RunPurpose
 from app.features.knowledge.chunking import Chunk
@@ -60,12 +64,17 @@ def _billed_input(totals: dict[str, int], cache_write_weight: float) -> int:
     return totals["input"] + round(totals["cache_write"] * cache_write_weight) + totals["cache_read"] // 10
 
 
-def _system(title: str, document: str, *, ttl: str | None = None) -> list[dict]:
+def _document(title: str, document: str) -> str:
     s = get_settings()
     if len(document) > s.knowledge_context_document_chars:
         document = document[: s.knowledge_context_document_chars] + "\n\n[… the rest of the document is cut]"
+    return f"<document title={title!r}>\n{document}\n</document>"
+
+
+def _system(title: str, document: str, *, ttl: str | None = None) -> list[dict]:
+    """The system blocks of a batch request (Anthropic format)."""
     cache: dict = {"type": "ephemeral", **({"ttl": ttl} if ttl else {})}
-    return [{"type": "text", "text": f"<document title={title!r}>\n{document}\n</document>", "cache_control": cache}]
+    return [{"type": "text", "text": _document(title, document), "cache_control": cache}]
 
 
 def _params(system: list[dict], chunk: str, model: str) -> dict:
@@ -110,6 +119,12 @@ def context_model() -> str:
     return get_settings().knowledge_context_model
 
 
+def batches_supported(model: str | None = None) -> bool:
+    """Message Batches exist for Claude only; other providers write every context live."""
+    ref = llm.ModelRef.parse(model or context_model())
+    return ref.provider in llm.PROFILES and llm.PROFILES[ref.provider].supports.batches
+
+
 def document_text(blocks) -> str:
     """The parsed document as Markdown-ish text, the way the model reads it."""
     parts = []
@@ -146,7 +161,8 @@ async def write_contexts(
         )
 
     model = context_model()
-    system = _system(title, document)
+    ref = llm.ModelRef.parse(model)
+    system = llm.profile(ref.provider).system_message([_document(title, document)], cache_ttl="5m")
     totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     declined = 0
     unavailable: Exception | None = None
@@ -158,12 +174,14 @@ async def write_contexts(
             return
         async with gate:
             try:
-                text, usage = await _context_for(system, chunks[i].text, model)
-            except (anthropic.APIConnectionError, anthropic.RateLimitError, anthropic.InternalServerError) as e:
-                unavailable = e
-                return
-            except anthropic.APIStatusError as e:  # a request Claude won't take: skip this chunk
-                log.warning("No context for chunk %s of document %s: %s", i, document_id, e)
+                text, usage = await _context_for(system, chunks[i].text, ref)
+            except Exception as e:
+                if llm.is_transient(e):
+                    unavailable = e
+                    return
+                if not llm.is_model_error(e):
+                    raise
+                log.warning("No context for chunk %s of document %s: %s", i, document_id, e)  # a request it won't take
                 declined += 1
                 return
         for key, value in usage.items():
@@ -181,7 +199,8 @@ async def write_contexts(
             await ai.record_usage(
                 tenant_id,
                 purpose=RunPurpose.KNOWLEDGE_CONTEXT,
-                model=model,
+                provider=ref.provider,
+                model=ref.model,
                 # Cache reads are billed at a tenth of the input price, so they count a tenth here.
                 input_tokens=_billed_input(totals, 1.25),
                 output_tokens=totals["output"],
@@ -198,9 +217,20 @@ async def write_contexts(
     return ContextResult(contexts, still_missing == 0, warning)
 
 
-async def _context_for(system: list[dict], chunk: str, model: str) -> tuple[str | None, dict[str, int]]:
-    response = await ai.claude_client().beta.messages.create(**_params(system, chunk, model))
-    return _text(response), _usage(response.usage)
+async def _context_for(system, chunk: str, ref: llm.ModelRef) -> tuple[str | None, dict[str, int]]:
+    s = get_settings()
+    reply = await llm.complete(
+        ref,
+        [system, HumanMessage(INSTRUCTIONS.format(chunk=chunk))],
+        max_tokens=400,
+        effort=s.knowledge_context_effort,
+        thinking={"type": "disabled"} if ref.provider == "anthropic" else None,
+    )
+    u = reply.usage
+    usage = {"input": u.input, "output": u.output, "cache_read": u.cache_read, "cache_write": u.cache_write}
+    if reply.finish == llm.REFUSED:
+        return None, usage
+    return reply.text[:_MAX_CONTEXT_CHARS] or None, usage
 
 
 # ---------- Message Batches ----------
@@ -209,7 +239,7 @@ async def _context_for(system: list[dict], chunk: str, model: str) -> tuple[str 
 async def submit_batch(title: str, document: str, chunks: list[Chunk], indexes: list[int]) -> dict:
     """Start a batch writing contexts for `chunks[i]` for each i in `indexes`. Returns the state to
     keep on the document. The document is cached for an hour, since a batch can run that long."""
-    model = context_model()
+    model = llm.ModelRef.parse(context_model()).model
     system = _system(title, document, ttl="1h")
     batch = await ai.claude_client().messages.batches.create(
         requests=[{"custom_id": f"chunk-{i}", "params": _params(system, chunks[i].text, model)} for i in indexes]
@@ -250,6 +280,7 @@ async def collect_batch(tenant_id: str, document_id: str, state: dict) -> dict[s
         await ai.record_usage(
             tenant_id,
             purpose=RunPurpose.KNOWLEDGE_CONTEXT,
+            provider="anthropic",  # batches are Claude's
             model=state["model"],
             input_tokens=_billed_input(totals, 2.0) // 2,
             output_tokens=totals["output"] // 2,

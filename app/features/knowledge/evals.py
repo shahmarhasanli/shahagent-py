@@ -14,17 +14,17 @@ should have no answer, and search should come back empty (or the AI should say i
 """
 
 import asyncio
-import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 
-import anthropic
+from langchain_core.messages import HumanMessage
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.tenancy import session_tenant
+from app.features.ai import llm
 from app.features.ai import service as ai
 from app.features.ai.models import RunPurpose
 from app.features.knowledge import rerank, service
@@ -53,6 +53,8 @@ Set "declines" if the answer says it doesn't know, can't find the information or
 instead of answering. Keep "note" to one short sentence about what is wrong, or empty."""
 
 JUDGE_SCHEMA = {
+    "title": "grade",
+    "description": "How the answer compares with the expected facts.",
     "type": "object",
     "properties": {
         "facts": {
@@ -185,7 +187,9 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
                 return Graded(answer=answer)  # nothing to grade against
             try:
                 verdict, tokens_in, tokens_out = await _judge(case, answer)
-            except (anthropic.APIError, ValueError) as e:
+            except Exception as e:
+                if not (llm.is_model_error(e) or isinstance(e, ValueError)):
+                    raise
                 log.warning("Grading eval case %s failed", case.id, exc_info=True)
                 return Graded(answer=answer, note=f"Not graded: {type(e).__name__}")
             totals["input"] += tokens_in
@@ -203,7 +207,8 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
             await ai.record_usage(
                 tenant_id,
                 purpose=RunPurpose.KNOWLEDGE_EVAL,
-                model=s.knowledge_eval_judge_model or s.ai_model,
+                provider=llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model).provider,
+                model=llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model).model,
                 input_tokens=totals["input"],
                 output_tokens=totals["output"],
                 details=[{"cases": min(len(cases), MAX_ANSWER_CASES)}],
@@ -213,26 +218,17 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
 async def _judge(case: Case, answer: str) -> tuple[dict, int, int]:
     s = get_settings()
     facts = case.expected_facts or ["(none: the knowledge base has no answer to this question)"]
-    response = await ai.claude_client().beta.messages.create(
-        model=s.knowledge_eval_judge_model or s.ai_model,
-        max_tokens=4000,
-        output_config={
-            "effort": s.knowledge_eval_judge_effort,
-            "format": {"type": "json_schema", "schema": JUDGE_SCHEMA},
-        },
-        messages=[
-            {
-                "role": "user",
-                "content": JUDGE_PROMPT.format(
-                    question=case.question, answer=answer or "(no answer)", facts="\n".join(f"- {f}" for f in facts)
-                ),
-            }
-        ],
+    prompt = JUDGE_PROMPT.format(
+        question=case.question, answer=answer or "(no answer)", facts="\n".join(f"- {f}" for f in facts)
     )
-    usage = response.usage
-    text = "".join(b.text for b in response.content if getattr(b, "type", None) == "text")
-    verdict = json.loads(text)  # ValueError if the grader didn't return JSON
-    return verdict, usage.input_tokens or 0, usage.output_tokens or 0
+    verdict, usage = await llm.structured(  # ValueError if the grader didn't return the JSON
+        llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model),
+        [HumanMessage(prompt)],
+        JUDGE_SCHEMA,
+        max_tokens=4000,
+        effort=s.knowledge_eval_judge_effort,
+    )
+    return verdict, usage.input, usage.output
 
 
 # ---------- tuning ----------

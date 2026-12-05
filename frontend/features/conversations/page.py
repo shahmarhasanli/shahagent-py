@@ -47,9 +47,32 @@ def conversation_list() -> None:
         )
 
 
+def _refund_card(m: dict, decided: set[str]) -> None:
+    """Approve / decline a refund the AI is waiting on (refunds.approve)."""
+    run_id = m["meta"]["run_id"]
+    if run_id in decided:
+        st.caption(t("refund_decided"))
+        return
+    if not can("refunds.approve"):
+        st.caption(t("refund_waiting"))
+        return
+    note = st.text_input(t("refund_note"), key=f"refund_note_{run_id}", placeholder=t("refund_note_placeholder"))
+    approve_col, decline_col = st.columns(2)
+    for col, approve, label in ((approve_col, True, "refund_approve"), (decline_col, False, "refund_decline")):
+        if col.button(t(label), key=f"refund_{label}_{run_id}", type="primary" if approve else "secondary"):
+            with st.spinner(t("refund_resuming")):
+                if call(api.decide_refund, run_id, approve, note.strip(), success=t("refund_done")):
+                    st.rerun()
+
+
 @st.fragment(run_every=4)
 def thread(conv_id: str) -> None:
     messages = call(api.list_messages, conv_id) or []
+    decided = {
+        (m.get("meta") or {}).get("run_id")
+        for m in messages
+        if (m.get("meta") or {}).get("event") == "refund_approval_decided"
+    }
     with st.container(height=480):
         if not messages:
             st.caption(t("no_messages"))
@@ -59,6 +82,8 @@ def thread(conv_id: str) -> None:
                 st.caption(f"{t('sender_' + m['sender_type'])}{note} · {fmt_time(m['created_at'])}")
                 if m["is_internal"]:
                     st.info(m["body"])
+                    if (m.get("meta") or {}).get("event") == "refund_approval":
+                        _refund_card(m, decided)
                 else:
                     st.markdown(m["body"])
 

@@ -20,7 +20,8 @@ the rule doesn't depend on what the model sends.
 
 Rules that must always hold are enforced in code by PRE_TOOL_HOOKS, which run before every tool.
 They can block a call (raise ToolError) or redirect it (return a result instead of running the
-tool), e.g. sending an over-limit refund to a human. Do not rely on the system prompt for these.
+tool), e.g. sending an over-limit refund to staff for approval. Do not rely on the system prompt
+for these.
 """
 
 import json
@@ -58,6 +59,8 @@ EVENT_VERIFIED = "customer_verified"
 EVENT_VERIFICATION_FAILED = "verification_failed"
 EVENT_REFUND_REQUESTED = "refund_requested"
 EVENT_HANDOFF = "handoff"
+EVENT_REFUND_APPROVAL = "refund_approval"  # a refund above the AI limit waits for staff (meta.run_id)
+EVENT_REFUND_DECIDED = "refund_approval_decided"  # staff approved or declined it (meta.run_id, approved)
 
 
 CUSTOMER = "customer"  # runs answering a customer (widget, channels): nobody's staff rights
@@ -92,6 +95,9 @@ class ToolContext:
     actor: Actor | None = None  # None: a customer run
     allowed: frozenset[str] = frozenset()  # tool names this run may call (set by the agent)
     sources: dict[str, str] = field(default_factory=dict)  # knowledge document id -> title, found by this run
+    # The run can pause for staff approval (customer replies). Set by the hook that asks for it.
+    approvals: bool = False
+    pending_approval: dict | None = None
 
     @property
     def audience(self) -> str:
@@ -417,27 +423,39 @@ async def _verify_customer(ctx: ToolContext, args: dict) -> str:
     )
 
 
-async def _request_refund(ctx: ToolContext, args: dict) -> str:
+def refund_request(args: dict) -> dict:
+    """request_refund's input, checked and normalised. Raises ToolError(validation)."""
     amount = args.get("amount")
-    currency = (args.get("currency") or "").strip()
-    reason = (args.get("reason") or "").strip()
-    reference = (args.get("reference") or "").strip() or None
+    currency = str(args.get("currency") or "").strip()
+    reason = str(args.get("reason") or "").strip()
+    reference = str(args.get("reference") or "").strip() or None
     if not isinstance(amount, int | float) or isinstance(amount, bool) or amount <= 0:
         raise ToolError(ToolError.VALIDATION, "amount must be a positive number")
     if not _CURRENCY_RE.match(currency):
         raise ToolError(ToolError.VALIDATION, "currency must be a 3-letter code such as AZN, USD or EUR")
     if not reason:
         raise ToolError(ToolError.VALIDATION, "reason must not be empty")
-    currency = currency.upper()
+    return {"amount": float(amount), "currency": currency.upper(), "reason": reason, "reference": reference}
+
+
+async def _request_refund(ctx: ToolContext, args: dict) -> str:
+    return await file_refund(ctx, refund_request(args))
+
+
+async def file_refund(ctx: ToolContext, refund: dict, approved_by: str | None = None) -> str:
+    """File a checked refund request (`refund_request`) for staff to process. `approved_by`: the team
+    member who approved it when it was above the AI limit."""
+    amount, currency, reference = refund["amount"], refund["currency"], refund["reference"]
+    approval = f" Approved by {approved_by}." if approved_by else ""
     async with tenant_session(ctx.tenant_id) as db:
         conv = await _get_conversation(db, ctx)
         await _note(
             db,
             conv,
             f"Refund request for staff to process: {amount:.2f} {currency}. "
-            f"Reference: {reference or '-'}. Reason: {reason}",
+            f"Reference: {reference or '-'}. Reason: {refund['reason']}.{approval}",
             EVENT_REFUND_REQUESTED,
-            amount=float(amount),
+            amount=amount,
             currency=currency,
             reference=reference,
         )
@@ -501,11 +519,24 @@ async def require_verified_customer(ctx: ToolContext, name: str, args: dict) -> 
 
 
 async def refund_limit(ctx: ToolContext, name: str, args: dict) -> str | None:
+    """A refund above AI_REFUND_AUTO_LIMIT is never filed by the AI. Where the run can pause
+    (customer replies), it waits for a team member with refunds.approve; otherwise the
+    conversation goes to a human."""
     if name != "request_refund":
         return None
     amount, limit = args.get("amount"), get_settings().ai_refund_auto_limit
     if not isinstance(amount, int | float) or isinstance(amount, bool) or amount <= limit:
         return None  # within the limit, or invalid (the handler reports that)
+    if ctx.approvals:
+        ctx.pending_approval = refund_request(args)
+        return json.dumps(
+            {
+                "status": "pending_approval",
+                "message": "This refund is above what you may approve, so a team member will review it. Tell the "
+                "customer briefly that a colleague is reviewing the refund and you'll reply here once they "
+                "decide. Don't promise the outcome or a time.",
+            }
+        )
     currency = str(args.get("currency") or "").upper()
     await _escalate(
         ctx,

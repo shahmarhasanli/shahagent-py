@@ -200,17 +200,8 @@ async def test_history_mapping():
     ]
 
 
-async def test_agent_failure_is_recorded_not_raised(client, owner, monkeypatch):
-    from types import SimpleNamespace
-
-    from app.features.ai import agent
-
-    async def boom(**_):
-        raise TypeError("Could not resolve authentication method")
-
-    monkeypatch.setattr(
-        agent, "get_client", lambda: SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=boom)))
-    )
+async def test_agent_failure_is_recorded_not_raised(client, owner, fake_claude):
+    fake_claude(TypeError("Could not resolve authentication method"))
     conv = (await client.post("/api/conversations", headers=owner, json={})).json()
     await client.post(
         f"/api/conversations/{conv['id']}/inbound", headers=owner, json={"body": "hi", "auto_reply": False}

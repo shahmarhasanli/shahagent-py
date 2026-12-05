@@ -1,7 +1,7 @@
-"""Reads scanned PDF pages (images without a text layer) with Claude.
+"""Reads scanned PDF pages (images without a text layer) with Claude, or another model that reads PDFs.
 
-Each page is sent on its own as a one-page PDF, so the text keeps its page number. Claude returns
-Markdown, which goes through the same block parser as everything else, so headings and tables in
+Each page is sent on its own as a one-page PDF (through app/features/ai/llm.py), so the text keeps
+its page number. The model returns Markdown, which goes through the same block parser as everything else, so headings and tables in
 a scan are kept.
 
 - The tokens count against the workspace's monthly AI budget (an AiRun with purpose
@@ -12,15 +12,15 @@ a scan are kept.
 """
 
 import asyncio
-import base64
 import hashlib
 import logging
 from dataclasses import dataclass
 
-import anthropic
+from langchain_core.messages import HumanMessage
 
 from app.config import get_settings
 from app.core.tenancy import tenant_session
+from app.features.ai import llm
 from app.features.ai import service as ai
 from app.features.ai.models import RunPurpose
 from app.features.knowledge.models import KnowledgeDocument
@@ -28,7 +28,6 @@ from app.features.knowledge.parsing import pdf_page
 
 log = logging.getLogger(__name__)
 
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
 OCR_PROMPT = """\
 This is one scanned page of a business document that will be added to a customer-support \
 knowledge base. Transcribe all of its text as Markdown, in reading order and in the original \
@@ -77,20 +76,28 @@ async def read_scanned_pages(
         )
         to_read = []
 
-    model = s.knowledge_ocr_model or s.ai_model
+    ref = llm.ModelRef.parse(s.knowledge_ocr_model or s.ai_model)
+    reader = llm.PROFILES.get(ref.provider)
+    if to_read and (reader is None or not reader.supports.pdf_input):
+        warnings.append(f"{len(to_read)} scanned page(s) were not read: the OCR model ({ref}) can't read PDF pages.")
+        to_read = []
+    model = ref.model
     used_in = used_out = 0
     read_now: list[int] = []
     unavailable: Exception | None = None
     try:
         for page in to_read:
             try:
-                text, tokens_in, tokens_out = await _read_page(pdf, page, model)
-            except (anthropic.APIConnectionError, anthropic.RateLimitError, anthropic.InternalServerError) as e:
-                unavailable = e
-                break
-            except anthropic.APIStatusError as e:  # a request Claude won't take (bad page, too large)
-                log.warning("Claude could not read page %s of document %s: %s", page, document_id, e)
-                warnings.append(f"Page {page} could not be read: {e.message}")
+                text, tokens_in, tokens_out = await _read_page(pdf, page, ref)
+            except Exception as e:
+                if llm.is_transient(e):
+                    unavailable = e
+                    break
+                if not llm.is_model_error(e):
+                    raise
+                # a request the model won't take (bad page, too large)
+                log.warning("The model could not read page %s of document %s: %s", page, document_id, e)
+                warnings.append(f"Page {page} could not be read: {getattr(e, 'message', None) or e}")
                 continue
             used_in, used_out = used_in + tokens_in, used_out + tokens_out
             read_now.append(page)
@@ -103,6 +110,7 @@ async def read_scanned_pages(
             await ai.record_usage(
                 tenant_id,
                 purpose=RunPurpose.KNOWLEDGE_OCR,
+                provider=ref.provider,
                 model=model,
                 input_tokens=used_in,
                 output_tokens=used_out,
@@ -117,39 +125,18 @@ async def read_scanned_pages(
     return OcrResult(texts, " ".join(warnings) or None)
 
 
-async def _read_page(pdf: bytes, page: int, model: str) -> tuple[str | None, int, int]:
+async def _read_page(pdf: bytes, page: int, ref: llm.ModelRef) -> tuple[str | None, int, int]:
     """(Markdown, input tokens, output tokens). Text is None when the model declined."""
     s = get_settings()
     single = await asyncio.to_thread(pdf_page, pdf, page)
-    extra: dict = {"betas": [FALLBACK_BETA], "fallbacks": "default"} if s.ai_refusal_fallback else {}
-    response = await ai.claude_client().beta.messages.create(
-        model=model,
-        max_tokens=8000,
-        output_config={"effort": s.knowledge_ocr_effort},
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "document",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "application/pdf",
-                            "data": base64.standard_b64encode(single).decode("ascii"),
-                        },
-                    },
-                    {"type": "text", "text": OCR_PROMPT},
-                ],
-            }
-        ],
-        **extra,
+    message = HumanMessage([llm.profile(ref.provider).pdf_block(single), {"type": "text", "text": OCR_PROMPT}])
+    reply = await llm.complete(
+        ref, [message], max_tokens=8000, effort=s.knowledge_ocr_effort, refusal_fallback=s.ai_refusal_fallback
     )
-    usage = response.usage
-    tokens = (usage.input_tokens or 0, usage.output_tokens or 0)
-    if response.stop_reason == "refusal":
+    tokens = (reply.usage.input, reply.usage.output)
+    if reply.finish == llm.REFUSED:
         return None, *tokens
-    text = "\n".join(b.text for b in response.content if getattr(b, "type", None) == "text").strip()
-    return text, *tokens
+    return reply.text, *tokens
 
 
 async def _save_cache(tenant_id: str, document_id: str, sha: str, texts: dict[int, str]) -> None:

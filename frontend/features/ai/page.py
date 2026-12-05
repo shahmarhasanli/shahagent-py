@@ -5,6 +5,12 @@ from core.ui import access_form, call, can, fmt_time
 from features.ai import api
 
 EFFORTS = [None, "low", "medium", "high", "xhigh", "max"]
+PROVIDER_NAMES = {
+    "anthropic": "Anthropic (Claude)",
+    "openai": "OpenAI",
+    "deepseek": "DeepSeek",
+    "gemini": "Google Gemini",
+}
 
 
 def _usage() -> None:
@@ -43,7 +49,18 @@ def _settings_form(s: dict, admin: bool) -> None:
         prompt = st.text_area(
             t("business_prompt"), value=s["system_prompt"], height=220, disabled=locked, help=t("business_prompt_help")
         )
-        c1, c2, c3 = st.columns(3)
+        providers = [None, *s.get("providers", [])]
+        if s.get("provider") and s["provider"] not in providers:
+            providers.append(s["provider"])  # chosen earlier, no longer set up on the server
+        c0, c1, c2, c3 = st.columns(4)
+        provider = c0.selectbox(
+            t("provider"),
+            providers,
+            index=providers.index(s.get("provider")),
+            format_func=lambda p: t("default") if p is None else PROVIDER_NAMES.get(p, p),
+            disabled=locked,
+            help=t("provider_help"),
+        )
         model = c1.text_input(t("model"), value=s["model"] or "", disabled=locked, help=t("model_help"))
         effort = c2.selectbox(
             t("effort"),
@@ -61,9 +78,13 @@ def _settings_form(s: dict, admin: bool) -> None:
             help=t("monthly_token_limit_help"),
         )
         if st.form_submit_button(t("save"), type="primary", disabled=locked):
-            changes = {"enabled": enabled, "assistant_name": name, "system_prompt": prompt}
-            if model.strip():
-                changes["model"] = model.strip()
+            changes = {
+                "enabled": enabled,
+                "assistant_name": name,
+                "system_prompt": prompt,
+                "provider": provider,
+                "model": model.strip() or None,
+            }
             if effort:
                 changes["effort"] = effort
             if limit:

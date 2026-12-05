@@ -65,10 +65,11 @@ async def monthly_usage(db: AsyncSession, settings: TenantAiSettings) -> Usage:
 
 
 def claude_client():
-    """The shared Anthropic client (tests replace it through agent.get_client)."""
-    from app.features.ai import agent  # agent imports this module
+    """The shared Anthropic SDK client, for what LangChain doesn't cover (Message Batches). Model
+    calls go through app.features.ai.llm."""
+    from app.features.ai import llm
 
-    return agent.get_client()
+    return llm.get_client()
 
 
 async def answer_for_eval(tenant_id: str, question: str) -> tuple[str, AiRun]:
@@ -83,11 +84,49 @@ async def budget_exceeded(tenant_id: str) -> bool:
         return (await monthly_usage(db, await get_ai_settings(db))).exceeded
 
 
+class ModelChoiceError(ValueError):
+    pass
+
+
+def model_choice(provider: str | None, model: str | None) -> str:
+    """The "provider:model" a workspace with these settings uses. Raises ModelChoiceError when this
+    server can't serve it: an unavailable provider, a model id naming another provider, or a
+    provider other than the server's with no model chosen."""
+    from app.features.ai import llm
+
+    s = get_settings()
+    named = llm.ModelRef.parse(model).provider if model and ":" in model else None
+    if named and named not in llm.KNOWN_PROVIDERS:
+        named = None
+    if provider and named and provider != named:
+        raise ModelChoiceError(f"The model {model!r} belongs to {named}, not {provider}")
+    effective = named or provider or s.ai_provider
+    if effective not in llm.available_providers():
+        raise ModelChoiceError(f"The model provider {effective!r} is not available on this server")
+    default = llm.ModelRef.parse(s.ai_model)
+    if not model and effective != default.provider:
+        raise ModelChoiceError(f"Choose a model for {effective}")
+    return str(llm.ModelRef.parse(model or s.ai_model, effective))
+
+
+def workspace_model(settings: TenantAiSettings) -> str:
+    """The workspace's model as "provider:model" (settings are validated when saved; a provider
+    removed from the server since then fails the run with a clear error instead)."""
+    try:
+        return model_choice(settings.provider, settings.model)
+    except ModelChoiceError:
+        from app.features.ai import llm
+
+        s = get_settings()
+        return str(llm.ModelRef.parse(settings.model or s.ai_model, settings.provider))
+
+
 async def record_usage(
     tenant_id: str,
     *,
     purpose: str,
     model: str,
+    provider: str | None = None,
     input_tokens: int,
     output_tokens: int,
     status: str = "completed",
@@ -99,6 +138,7 @@ async def record_usage(
         db.add(
             AiRun(
                 purpose=purpose,
+                provider=provider,
                 model=model,
                 status=status,
                 input_tokens=input_tokens,

@@ -157,7 +157,7 @@ async def test_stream_ticket_is_single_use_and_session_token_rejected(client, ow
 
 
 async def test_staff_takeover_during_generation_discards_ai_reply(client, owner, monkeypatch):
-    from app.features.ai import agent
+    from app.features.ai import llm
 
     conv = (await client.post("/api/conversations", headers=owner, json={})).json()
     await client.post(
@@ -175,7 +175,7 @@ async def test_staff_takeover_during_generation_discards_ai_reply(client, owner,
         return await original(**kwargs)
 
     fake.beta.messages.create = create_while_staff_takes_over
-    monkeypatch.setattr(agent, "get_client", lambda: fake)
+    monkeypatch.setattr(llm, "get_client", lambda: fake)
 
     r = await client.post(f"/api/ai/conversations/{conv['id']}/reply", headers=owner)
     assert r.json() is None

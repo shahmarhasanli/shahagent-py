@@ -493,6 +493,7 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
         if (
             batch_contexts is None
             and s.knowledge_context_batch_min_chunks > 0
+            and context.batches_supported(model)
             and len(missing) >= s.knowledge_context_batch_min_chunks
             and not await ai.budget_exceeded(tenant_id)
         ):

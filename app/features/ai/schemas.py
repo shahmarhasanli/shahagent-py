@@ -1,6 +1,8 @@
 """DTOs shared by several slices. Slice-only requests and responses live in their slice."""
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.features.ai.llm import available_providers
 
 
 class AiSettingsOut(BaseModel):
@@ -9,6 +11,9 @@ class AiSettingsOut(BaseModel):
     enabled: bool
     assistant_name: str
     system_prompt: str
+    provider: str | None  # null: the server's default provider
     model: str | None
     effort: str | None
     monthly_token_limit: int | None
+    # Model providers this server can use (their package and API key are set up).
+    providers: list[str] = Field(default_factory=available_providers)

@@ -19,14 +19,26 @@ class Settings(BaseSettings):
     cors_origins: str = "*"
 
     anthropic_api_key: str | None = None
+    # Provider of model ids given without a "provider:" prefix (app/features/ai/llm.py).
+    ai_provider: str = "anthropic"
+    # Other model providers, each available once its key is set (and `uv sync --group providers`).
+    openai_api_key: str | None = None
+    deepseek_api_key: str | None = None
+    google_api_key: str | None = None
+    # LangSmith tracing sends prompts and replies to an outside service: off unless turned on here.
+    langsmith_tracing_enabled: bool = False
     ai_model: str = "claude-opus-5-5"
     ai_effort: str = "medium"  # low | medium | high | xhigh | max
     ai_max_tokens: int = 16000
     ai_max_tool_iterations: int = 8
     ai_history_messages: int = 40
     ai_refusal_fallback: bool = True
-    # The AI may file refund requests up to this amount; larger ones are escalated to a human.
+    # The AI may file refund requests up to this amount. Larger ones wait for a team member with
+    # refunds.approve (the run pauses), or with approvals off go straight to a human.
     ai_refund_auto_limit: float = 100.0
+    ai_refund_approvals: bool = True
+    # A refund approval not decided within this many hours goes to a human instead.
+    ai_approval_ttl_hours: int = 48
     # Failed identity checks allowed per conversation before the AI hands off to a human.
     ai_max_verification_attempts: int = 3
     # Per-workspace monthly cap (input + output tokens) when the workspace sets none. "none" in .env = no cap.
