@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.core.tenancy import session_tenant
+from app.core.tenancy import session_tenant, tenant_session
 from app.features.ai.models import AiRun, TenantAiSettings
 
 
@@ -52,3 +52,48 @@ async def monthly_usage(db: AsyncSession, settings: TenantAiSettings) -> Usage:
     if limit is None:
         limit = get_settings().ai_default_monthly_token_limit
     return Usage(month_start=start, tokens_used=int(tokens), token_limit=limit, runs=int(runs))
+
+
+# ---------- Claude access for other modules ----------
+# Other modules (knowledge OCR) call Claude through these, so their usage counts against the
+# workspace's monthly budget and shows up in GET /api/ai/usage like conversation replies.
+
+
+def claude_client():
+    """The shared Anthropic client (tests replace it through agent.get_client)."""
+    from app.features.ai import agent  # agent imports this module
+
+    return agent.get_client()
+
+
+async def budget_exceeded(tenant_id: str) -> bool:
+    async with tenant_session(tenant_id) as db:
+        return (await monthly_usage(db, await get_ai_settings(db))).exceeded
+
+
+async def record_usage(
+    tenant_id: str,
+    *,
+    purpose: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    status: str = "completed",
+    error: str | None = None,
+    details: list | None = None,
+) -> None:
+    """Store an AiRun that isn't a conversation reply (no conversation_id)."""
+    async with tenant_session(tenant_id) as db:
+        db.add(
+            AiRun(
+                purpose=purpose,
+                model=model,
+                status=status,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=0,
+                tool_calls=details or [],
+                error=error,
+            )
+        )
+        await db.commit()

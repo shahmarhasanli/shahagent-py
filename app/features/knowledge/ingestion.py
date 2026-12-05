@@ -4,7 +4,8 @@
                                    │
               worker claims job ◄──┘  (SELECT … FOR UPDATE SKIP LOCKED, so several workers are safe)
                                    │
-              read file → extract text → chunk → embed  (no DB connection held meanwhile)
+              read file → parse blocks (+ Claude for scanned pages) → chunk → embed changed chunks
+                                   │                     (no DB connection held meanwhile)
                                    │
               swap chunks in one transaction → document `ready`
 
@@ -12,28 +13,34 @@ Failures are either permanent (unreadable or empty file: fail now, retrying can'
 transient (embeddings API down, storage hiccup: retry with backoff, then dead-letter). On the last
 attempt an embeddings failure no longer blocks the document: it is indexed keyword-only, with a
 warning in `error`. Re-indexing a ready document keeps the old chunks searchable until the new ones
-are written, and if it finally fails the old version keeps serving.
+are written, and if it finally fails the old version keeps serving. Chunks whose embedding input
+didn't change keep their vectors (matched by content_hash and embedding_model), so reprocessing
+or editing a document only pays for what changed.
 """
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import undefer
 
 from app.config import get_settings
 from app.core.storage import get_storage, storage_key
 from app.core.tenancy import SKIP_TENANT_FILTER, TenantScopeError, session_tenant, tenant_session
 from app.db import SessionLocal, new_id, utcnow
-from app.features.knowledge import embeddings, service
+from app.features.knowledge import embeddings, ocr, parsing, service
+from app.features.knowledge.chunking import chunk_blocks, embedding_text
 from app.features.knowledge.models import (
     DocumentStatus,
     JobStatus,
     KnowledgeChunk,
     KnowledgeDocument,
     KnowledgeIngestionJob,
+    Visibility,
 )
 
 log = logging.getLogger(__name__)
@@ -85,13 +92,15 @@ async def create_document(
     tags: list[str],
     source_filename: str | None,
     created_by: str | None,
+    visibility: str = Visibility.CUSTOMER_SAFE,
 ) -> KnowledgeDocument:
     """Store the file and queue it for indexing. Raises ValueError for an unsupported file type."""
-    service.ensure_supported(filename, mime_type)
+    parsing.ensure_supported(filename, mime_type)
     doc = KnowledgeDocument(
         id=new_id(),
         title=title,
         tags=tags,
+        visibility=visibility,
         source_filename=source_filename,
         mime_type=mime_type,
         size_bytes=len(data),
@@ -116,16 +125,22 @@ async def create_document(
     return doc
 
 
+async def _has_active_job(db: AsyncSession, document_id: str) -> bool:
+    return bool(
+        await db.scalar(
+            select(KnowledgeIngestionJob.id).where(
+                KnowledgeIngestionJob.document_id == document_id,
+                KnowledgeIngestionJob.status.in_(_ACTIVE_JOB_STATUSES),
+            )
+        )
+    )
+
+
 async def reprocess_document(db: AsyncSession, doc: KnowledgeDocument) -> KnowledgeDocument:
     """Queue a fresh index of the stored file. A ready document stays searchable meanwhile."""
     if not doc.storage_key:
         raise NoStoredFileError
-    active = await db.scalar(
-        select(KnowledgeIngestionJob.id).where(
-            KnowledgeIngestionJob.document_id == doc.id, KnowledgeIngestionJob.status.in_(_ACTIVE_JOB_STATUSES)
-        )
-    )
-    if active:
+    if await _has_active_job(db, doc.id):
         raise AlreadyQueuedError
     if doc.status == DocumentStatus.FAILED:
         doc.status = DocumentStatus.UPLOADED
@@ -134,6 +149,52 @@ async def reprocess_document(db: AsyncSession, doc: KnowledgeDocument) -> Knowle
     await db.commit()
     await db.refresh(doc)
     _notify_worker()
+    return doc
+
+
+async def update_document(
+    db: AsyncSession,
+    doc: KnowledgeDocument,
+    *,
+    title: str | None = None,
+    tags: list[str] | None = None,
+    visibility: str | None = None,
+) -> KnowledgeDocument:
+    """Change a document's details. Visibility and tags apply at once (search reads them from the
+    document). A new title is part of every chunk's keyword vector and embedding: keyword vectors
+    are rewritten now, and the document is queued for re-embedding when embeddings are on."""
+    if tags is not None:
+        doc.tags = tags
+    if visibility is not None:
+        doc.visibility = visibility
+    retitled = title is not None and title != doc.title
+    if retitled:
+        doc.title = title
+        chunks = (
+            await db.execute(
+                select(KnowledgeChunk.id, KnowledgeChunk.heading_path, KnowledgeChunk.text).where(
+                    KnowledgeChunk.document_id == doc.id
+                )
+            )
+        ).all()
+        for chunk_id, heading_path, text in chunks:
+            await db.execute(
+                update(KnowledgeChunk)
+                .where(KnowledgeChunk.id == chunk_id)
+                .values(search_vector=service.keyword_vector(title, heading_path, text))
+            )
+    queue = (
+        retitled
+        and doc.storage_key is not None
+        and embeddings.get_embedder() is not None
+        and not await _has_active_job(db, doc.id)
+    )
+    if queue:
+        db.add(KnowledgeIngestionJob(document_id=doc.id))
+    await db.commit()
+    await db.refresh(doc)
+    if queue:
+        _notify_worker()
     return doc
 
 
@@ -245,52 +306,80 @@ async def _finish(job: ClaimedJob, status: str, error: BaseException | None, *, 
         await db.commit()
 
 
+@dataclass
+class _Previous:
+    """What step 1 reads about the current index, for reuse in step 2."""
+
+    title: str
+    key: str
+    mime: str
+    ocr_cache: dict | None
+    vectors: dict[tuple[str, str], list[float]]  # (content_hash, embedding_model) → vector
+
+
 async def _index_document(tenant_id: str, document_id: str, *, allow_missing_embeddings: bool) -> None:
-    s = get_settings()
-
     # 1. Short session: mark processing and read what the work needs.
-    async with tenant_session(tenant_id) as db:
-        doc = await db.get(KnowledgeDocument, document_id)
-        if doc is None:
-            return  # deleted after it was queued
-        if not doc.storage_key:
-            raise PermanentIngestionError("The original file is not stored; upload the document again.")
-        if doc.status != DocumentStatus.READY:  # a ready document stays searchable while re-indexing
-            doc.status = DocumentStatus.PROCESSING
-        title, key, mime = doc.title, doc.storage_key, doc.mime_type
-        await db.commit()
+    previous = await _start_indexing(tenant_id, document_id)
+    if previous is None:
+        return  # deleted after it was queued
 
-    # 2. No DB connection from here until the results are saved.
+    # 2. No DB connection from here until the results are saved (OCR's usage record aside).
     try:
-        data = await get_storage().read(key)
+        data = await get_storage().read(previous.key)
     except FileNotFoundError as e:
         raise PermanentIngestionError("The stored file is missing; upload the document again.") from e
     except OSError as e:
         raise TransientIngestionError(f"Could not read the stored file: {e}") from e
 
-    filename = key.rsplit("/", 1)[-1]
+    filename = previous.key.rsplit("/", 1)[-1]
     try:
-        text = await asyncio.to_thread(service.extract_text, filename, mime, data)
+        parsed = await asyncio.to_thread(parsing.parse_document, filename, previous.mime, data)
     except ValueError as e:
         raise PermanentIngestionError(str(e)) from e
-    if not text.strip():
-        raise PermanentIngestionError("No text could be extracted from the file.")
 
-    pieces = service.chunk_text(text, s.knowledge_chunk_chars, s.knowledge_chunk_overlap)
-    if not pieces:
-        raise PermanentIngestionError("The document produced no searchable text.")
+    warnings: list[str] = []
+    blocks = parsed.blocks
+    if parsed.scanned_pages:
+        try:
+            result = await ocr.read_scanned_pages(
+                tenant_id,
+                document_id,
+                data,
+                parsed.scanned_pages,
+                previous.ocr_cache,
+                final_attempt=allow_missing_embeddings,
+            )
+        except ocr.OcrTemporarilyUnavailable as e:
+            raise TransientIngestionError(str(e)) from e
+        for page, text in result.pages.items():
+            blocks = blocks + parsing.markdown_blocks(text, page=page)
+        blocks = sorted(blocks, key=lambda b: b.page or 0)  # stable: keeps order within a page
+        if result.warning:
+            warnings.append(result.warning)
 
-    vectors, warning = None, None
+    s = get_settings()
+    chunks = chunk_blocks(blocks, s.knowledge_chunk_chars, s.knowledge_chunk_overlap)
+    if not chunks:
+        raise PermanentIngestionError(" ".join(["No text could be extracted from the file.", *warnings]))
+
+    inputs = [embedding_text(previous.title, c.heading_path, c.text) for c in chunks]
+    hashes = [hashlib.sha256(text.encode("utf-8")).hexdigest() for text in inputs]
+    vectors: list[list[float] | None] = [None] * len(chunks)
     embedder = embeddings.get_embedder()
     if embedder is not None:
-        inputs = [service.embedding_input(title, heading, chunk) for chunk, heading in pieces]
-        try:
-            vectors = await embedder.embed(inputs, "document")
-        except Exception as e:
-            if not allow_missing_embeddings:
-                raise TransientIngestionError(f"Embeddings failed: {_short(e)}") from e
-            log.warning("Indexing document %s without embeddings after repeated failures", document_id)
-            warning = f"Indexed for keyword search only; embeddings failed: {_short(e)}"
+        for i, content_hash in enumerate(hashes):
+            vectors[i] = previous.vectors.get((content_hash, s.embedding_model))
+        missing = [i for i, v in enumerate(vectors) if v is None]
+        if missing:
+            try:
+                fresh = await embedder.embed([inputs[i] for i in missing], "document")
+                for i, vector in zip(missing, fresh, strict=True):
+                    vectors[i] = vector
+            except Exception as e:
+                if not allow_missing_embeddings:
+                    raise TransientIngestionError(f"Embeddings failed: {_short(e)}") from e
+                log.warning("Indexing document %s without embeddings after repeated failures", document_id)
+                warnings.append(f"Indexed for keyword search only; embeddings failed: {_short(e)}")
 
     # 3. One transaction swaps the old chunks for the new ones.
     async with tenant_session(tenant_id) as db:
@@ -298,18 +387,53 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
         if doc is None:
             return
         await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id))
-        for i, (chunk, heading) in enumerate(pieces):
+        for i, chunk in enumerate(chunks):
             db.add(
                 KnowledgeChunk(
                     document_id=document_id,
                     chunk_index=i,
-                    text=chunk,
-                    heading=heading,
-                    embedding=vectors[i] if vectors else None,
+                    text=chunk.text,
+                    heading_path=chunk.heading_path,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    content_hash=hashes[i],
+                    embedding_model=s.embedding_model if vectors[i] is not None else None,
+                    embedding=vectors[i],
+                    # The current title, in case it was edited while this run was working.
+                    search_vector=service.keyword_vector(doc.title, chunk.heading_path, chunk.text),
                 )
             )
         doc.status = DocumentStatus.READY
-        doc.char_count = len(text)
+        doc.char_count = sum(len(b.text) for b in blocks)
         doc.indexed_at = utcnow()
-        doc.error = warning
+        doc.error = _short(" ".join(warnings)) if warnings else None
         await db.commit()
+
+
+async def _start_indexing(tenant_id: str, document_id: str) -> _Previous | None:
+    async with tenant_session(tenant_id) as db:
+        doc = await db.get(KnowledgeDocument, document_id, options=[undefer(KnowledgeDocument.ocr_cache)])
+        if doc is None:
+            return None
+        if not doc.storage_key:
+            raise PermanentIngestionError("The original file is not stored; upload the document again.")
+        if doc.status != DocumentStatus.READY:  # a ready document stays searchable while re-indexing
+            doc.status = DocumentStatus.PROCESSING
+        rows = (
+            await db.execute(
+                select(KnowledgeChunk.content_hash, KnowledgeChunk.embedding_model, KnowledgeChunk.embedding).where(
+                    KnowledgeChunk.document_id == document_id,
+                    KnowledgeChunk.content_hash.is_not(None),
+                    KnowledgeChunk.embedding.is_not(None),
+                )
+            )
+        ).all()
+        previous = _Previous(
+            title=doc.title,
+            key=doc.storage_key,
+            mime=doc.mime_type,
+            ocr_cache=doc.ocr_cache,
+            vectors={(h, m): list(v) for h, m, v in rows},
+        )
+        await db.commit()
+        return previous

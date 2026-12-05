@@ -187,10 +187,21 @@ async def _search_knowledge_base(ctx: ToolContext, args: dict) -> str:
     if not query:
         raise ToolError(ToolError.VALIDATION, "query must not be empty")
     async with tenant_session(ctx.tenant_id) as db:
-        hits = await knowledge.search(db, query)
+        # Customers only ever get answers from customer-safe and public documents.
+        hits = await knowledge.search(db, query, audience="customer")
     if not hits:
         return "No matching knowledge base entries. Do not guess; say you are not sure or offer a human."
-    return json.dumps([{"source": h["document_title"], "excerpt": h["text"]} for h in hits], ensure_ascii=False)
+    return json.dumps([_kb_hit(h) for h in hits], ensure_ascii=False)
+
+
+def _kb_hit(hit: dict) -> dict:
+    out = {"source": hit["document_title"], "excerpt": hit["text"]}
+    if hit.get("heading_path"):
+        out["section"] = hit["heading_path"]
+    if hit.get("page_start"):
+        start, end = hit["page_start"], hit["page_end"] or hit["page_start"]
+        out["pages"] = str(start) if start == end else f"{start}-{end}"
+    return out
 
 
 async def _update_contact_details(ctx: ToolContext, args: dict) -> str:

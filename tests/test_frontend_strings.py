@@ -16,6 +16,8 @@ LANGS = ("en", "az")
 DYNAMIC = {
     "status_": ["open", "pending_human", "closed"],
     "doc_status_": ["uploaded", "processing", "ready", "failed"],
+    "visibility_": ["internal", "customer_safe", "public"],
+    "audience_": ["staff", "customer"],
     "sender_": ["contact", "ai", "employee", "system"],
     "channel_": ["web_widget", "email", "phone", "whatsapp", "telegram", "instagram", "messenger"],
     "role_": ["owner", "admin", "agent"],

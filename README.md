@@ -88,6 +88,43 @@ API process (`app/features/knowledge/worker.py`) claims jobs from a Postgres que
 Documents added before stored files existed (migration 0002) have no file, so they can't be
 reprocessed; upload them again.
 
+### Formats, structure and scanned pages
+
+Every format is parsed into the same blocks (headings, paragraphs, list items, table rows), then
+chunked by structure (`app/features/knowledge/parsing.py`, `chunking.py`):
+
+| Format | What is kept |
+|---|---|
+| PDF | text per page, with page numbers; scanned pages are read by Claude (below) |
+| DOCX | Word heading styles as headings, lists, tables |
+| XLSX | one section per sheet, every row labelled with its column headers |
+| PPTX | slide titles as headings, slide numbers as pages, tables, speaker notes |
+| HTML | h1–h6, paragraphs, lists, tables; scripts, styles and navigation are dropped |
+| CSV | rows labelled "Header: value", delimiter detected (`,` `;` or tab) |
+| MD, TXT, JSON | `#` headings, bullets, Markdown tables; short Title Case lines count as headings |
+
+Old binary Office files (.doc, .xls, .ppt) are refused with 415: save them in the new format.
+
+A chunk never crosses a heading of its own level or higher, starts with its heading, and records
+its heading path ("Prices › Vaccination") and page range. Long paragraphs are split at sentence
+boundaries, and the last sentences of a chunk are repeated at the start of the next one. Search
+results and the AI tool return the section and pages with each excerpt.
+
+Scanned PDF pages (images with almost no text) are sent to Claude one page at a time and come back
+as Markdown. This uses the workspace's monthly AI token budget (it shows in `GET /api/ai/usage`).
+With the budget spent, scanned pages are skipped and `error` says so. The text is cached on the
+document, so reprocessing doesn't pay again. Settings: `KNOWLEDGE_OCR_ENABLED` (true),
+`KNOWLEDGE_OCR_MAX_PAGES` (20), `KNOWLEDGE_OCR_MODEL` (defaults to `AI_MODEL`), `KNOWLEDGE_OCR_EFFORT`
+(low).
+
+### Visibility
+
+Each document has a `visibility`: `internal` (staff only), `customer_safe` (the default: the AI may
+use it with customers) or `public` (may also be published as is). The customer-facing AI only
+searches `customer_safe` and `public` documents. Staff search everything; `GET
+/api/knowledge/search?audience=customer` shows what customers' AI would find. Change it, the
+title or the tags with `PATCH /api/knowledge/documents/{id}`; visibility applies at once.
+
 ### Knowledge search
 
 Search is hybrid: Postgres full-text search for keywords plus pgvector similarity over
@@ -96,12 +133,22 @@ Search is hybrid: Postgres full-text search for keywords plus pgvector similarit
 keyword-only. `EMBEDDING_DIMENSIONS` (default 1024) is fixed when the table is created, so changing
 it means a migration and re-embedding.
 
+Keywords work for Azerbaijani and Turkish word forms (`terms.py`): each word is stored as itself,
+without diacritics (qiymət → qiymet) and as a light stem (qiymətlərimizdən → qiymet), and queries go
+through the same steps. So "qiymetler" finds "qiymətlərimizdən". The document title and section
+path are part of every chunk's keyword vector and rank higher than body text.
+
+When a document is reindexed, chunks whose text, section and title didn't change keep their
+vectors, so reprocessing only pays for what changed. A new title is applied to keyword search at
+once and queues a re-embed.
+
 ## Quick tour
 
 1. `POST /api/auth/register` creates a user and a workspace and returns a token plus workspace ids.
 2. Send `Authorization: Bearer <token>` and `X-Tenant-Id: <workspace id>` on every staff call.
-3. `POST /api/knowledge/documents/text` (or `/upload` for PDF, TXT, MD, CSV or JSON) adds knowledge.
-   It answers 202 and indexes in the background; `GET /api/knowledge/documents` shows the status.
+3. `POST /api/knowledge/documents/text` (or `/upload` for PDF, DOCX, XLSX, PPTX, HTML, TXT, MD, CSV
+   or JSON) adds knowledge, with an optional `visibility`. It answers 202 and indexes in the
+   background; `GET /api/knowledge/documents` shows the status.
 4. `PATCH /api/ai/settings` sets the business prompt, assistant name, model, effort and monthly
    token limit. `GET /api/ai/usage` shows this month's token use.
 5. `POST /api/widgets` returns a `widget_key`. Open the demo page with it and chat.
@@ -143,7 +190,8 @@ app/
     auth/                 register, login
     conversations/        conversations, messages, staff inbox
     ai/                   agent loop, tools, settings, usage + budgets, run log
-    knowledge/            ingestion queue + worker, stored files, chunking, embeddings, hybrid search
+    knowledge/            ingestion queue + worker, stored files, parsing, structured chunking,
+                          AZ/TR keyword terms, scanned pages via Claude, embeddings, hybrid search
     widget/               widget admin + public visitor API
 frontend/                 Streamlit staff app
   app.py                  shell: sidebar and navigation built from the feature list

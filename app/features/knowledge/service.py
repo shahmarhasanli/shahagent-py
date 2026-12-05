@@ -1,132 +1,58 @@
-"""Knowledge base text processing and retrieval (used by the slices and by the AI tools).
+"""Knowledge base retrieval, used by the search slice and by the AI tools.
 
-Document lifecycle (upload, background indexing, reprocess, delete) lives in ingestion.py.
+The rest of the pipeline lives beside it: parsing.py (files → blocks), chunking.py (blocks →
+chunks), terms.py (AZ/TR/EN keyword terms), ocr.py (scanned pages via Claude), embeddings.py,
+and ingestion.py (the document lifecycle and background indexing).
 
 Search is hybrid and runs in PostgreSQL:
-- keyword: Postgres full-text search (`simple` config, so EN, AZ and TR all work without stemming)
-- semantic: pgvector cosine distance over Voyage embeddings, when VOYAGE_API_KEY is set
+- keyword: full-text search over `search_vector` (GIN index). Both documents and queries go
+  through terms.py, so "qiymetler" finds "qiymətlərimizdən" and a title match ranks higher.
+- semantic: pgvector cosine distance over Voyage embeddings, when VOYAGE_API_KEY is set.
 The two ranked lists are merged with reciprocal rank fusion. Without embeddings (no key, or the
 embeddings call failed) search is keyword-only, so the knowledge base keeps working.
+
+`audience="customer"` limits results to documents customers may see (customer_safe and public).
+The customer-facing AI always searches that way; staff search everything and can test as a customer.
 
 All functions take a workspace-bound session; tenant filtering is automatic (app.core.tenancy),
 and it applies to the vector query too because it is an ordinary ORM select.
 """
 
-import io
-import re
+from typing import Literal
 
-from sqlalchemy import func, literal_column, or_, select, text
+from sqlalchemy import func, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.features.knowledge import embeddings
-from app.features.knowledge.models import KnowledgeChunk, KnowledgeDocument
+from app.features.knowledge import embeddings, terms
+from app.features.knowledge.models import KnowledgeChunk, KnowledgeDocument, Visibility
 
-_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
-_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+)$")
+Audience = Literal["staff", "customer"]
+
 _RRF_K = 60  # standard reciprocal-rank-fusion constant
 _CANDIDATES_PER_RESULT = 4  # each search fetches top_k * this from both lists before fusing
 
 
-# Postgres' 'simple' config keeps every word and ts_rank has no IDF, so without this a question
-# like "what are your hours?" would match every chunk containing "are" or "your".
-_STOP_WORDS = frozenset(
-    # English
-    "a an and are as at be but by can do does for from have how i if in is it its me my no not of on or"
-    " our so than that the their them then there these they this to us was we were what when where which"
-    " who why will with you your much many any some about please"
-    # Azerbaijani
-    " və ilə bu o bir da də ki üçün nə necə niyə hansı mən sən siz biz onlar var yox mi mı mu mü"
-    # Turkish
-    " ve ile bu şu bir de da ki için ne nasıl neden hangi ben sen siz biz onlar var yok mi mı mu mü".split()
-)
+def keyword_vector(title: str, heading_path: str | None, text_: str):
+    """SQL expression for KnowledgeChunk.search_vector: title and heading path weighted 'A'."""
+    head = terms.index_terms(f"{title} {heading_path or ''}")
+    return func.setweight(func.to_tsvector("simple", head), literal_column("'A'")).op("||")(
+        func.to_tsvector("simple", terms.index_terms(text_))
+    )
 
 
-def tokenize(text: str) -> list[str]:
-    return [t for t in _TOKEN_RE.findall(text.lower()) if len(t) > 1 and t not in _STOP_WORDS]
-
-
-_TEXT_EXTENSIONS = (".txt", ".md", ".markdown", ".csv", ".json")
-
-
-def _is_pdf(filename: str, mime_type: str) -> bool:
-    return mime_type == "application/pdf" or filename.lower().endswith(".pdf")
-
-
-def _is_text(filename: str, mime_type: str) -> bool:
-    return filename.lower().endswith(_TEXT_EXTENSIONS) or mime_type.startswith("text/")
-
-
-def ensure_supported(filename: str, mime_type: str) -> None:
-    """Raise ValueError for a file type extract_text can never read, so uploads fail up front."""
-    if not (_is_pdf(filename, mime_type) or _is_text(filename, mime_type)):
-        raise ValueError(f"Unsupported file type: {filename} ({mime_type}). Use PDF, TXT, MD, CSV or JSON.")
-
-
-def extract_text(filename: str, mime_type: str, data: bytes) -> str:
-    """Plain text of a file. CPU-bound for PDFs, so call it in a thread. ValueError = unreadable."""
-    ensure_supported(filename, mime_type)
-    if _is_pdf(filename, mime_type):
-        from pypdf import PdfReader
-        from pypdf.errors import PyPdfError
-
-        try:
-            reader = PdfReader(io.BytesIO(data))
-            return "\n\n".join((page.extract_text() or "") for page in reader.pages)
-        except PyPdfError as e:
-            raise ValueError(f"The PDF could not be read: {e}") from e
-    return data.decode("utf-8", errors="replace")
-
-
-def chunk_text(text: str, size: int, overlap: int) -> list[tuple[str, str | None]]:
-    """Split on paragraphs, packing them into ~`size` char chunks. Returns (text, heading)."""
-    text = text.replace("\r\n", "\n").strip()
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    chunks: list[tuple[str, str | None]] = []
-    buf = ""
-    heading: str | None = None
-    buf_heading: str | None = None
-
-    def flush() -> None:
-        nonlocal buf
-        if buf.strip():
-            chunks.append((buf.strip(), buf_heading))
-        buf = buf[-overlap:] if overlap and len(buf) > overlap else ""
-
-    for para in paragraphs:
-        m = _HEADING_RE.match(para.splitlines()[0])
-        if m:
-            heading = m.group(1).strip()[:300]
-        # Hard-split paragraphs longer than the chunk size.
-        pieces = [para[i : i + size] for i in range(0, len(para), size)] or [para]
-        for piece in pieces:
-            if len(buf) + len(piece) + 2 > size and buf:
-                flush()
-            if not buf.strip():
-                buf_heading = heading
-            buf = f"{buf}\n\n{piece}" if buf else piece
-    if buf.strip():
-        chunks.append((buf.strip(), buf_heading))
-    return chunks
-
-
-def embedding_input(title: str, heading: str | None, chunk: str) -> str:
-    # The title and heading give a short chunk the context it needs to match questions about it.
-    return "\n".join(part for part in (title, heading, chunk) if part)
-
-
-async def search(db: AsyncSession, query: str, top_k: int | None = None) -> list[dict]:
+async def search(db: AsyncSession, query: str, top_k: int | None = None, audience: Audience = "staff") -> list[dict]:
     s = get_settings()
     top_k = top_k or s.knowledge_top_k
     query = query.strip()
     if not query:
         return []
-    terms = sorted(set(tokenize(query)))  # may be empty ("how much is it?"): then semantic only
+    query_terms = terms.query_terms(query)  # may be empty ("how much is it?"): then semantic only
     candidates = top_k * _CANDIDATES_PER_RESULT
 
     # Embed before the first query, so no DB connection is held during the API call.
     vectors = await embeddings.embed_or_none([query], "query")
-    if not terms and not vectors:
+    if not query_terms and not vectors:
         return []
 
     ready = (
@@ -134,18 +60,19 @@ async def search(db: AsyncSession, query: str, top_k: int | None = None) -> list
         .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id)
         .where(KnowledgeDocument.status == "ready")
     )
+    if audience == "customer":
+        ready = ready.where(KnowledgeDocument.visibility.in_(Visibility.CUSTOMER_FACING))
 
-    # Keyword: any query word, in the chunk or its document's title. Tokens are \w+ only, so the
-    # OR expression can't inject tsquery syntax.
+    # Keyword: any query term. Terms are letters and digits only, so the OR expression can't
+    # inject tsquery syntax.
     keyword_rows = []
-    if terms:
-        tsquery = func.to_tsquery("simple", " | ".join(terms))
-        title_vector = func.setweight(func.to_tsvector("simple", KnowledgeDocument.title), literal_column("'A'"))
-        rank = func.ts_rank_cd(KnowledgeChunk.search_vector.op("||")(title_vector), tsquery)
+    if query_terms:
+        tsquery = func.to_tsquery("simple", " | ".join(query_terms))
+        rank = func.ts_rank_cd(KnowledgeChunk.search_vector, tsquery)
         keyword_rows = (
             await db.execute(
                 ready.add_columns(rank)
-                .where(or_(KnowledgeChunk.search_vector.op("@@")(tsquery), title_vector.op("@@")(tsquery)))
+                .where(KnowledgeChunk.search_vector.op("@@")(tsquery))
                 .order_by(rank.desc(), KnowledgeChunk.chunk_index)
                 .limit(candidates)
             )
@@ -181,6 +108,9 @@ async def search(db: AsyncSession, query: str, top_k: int | None = None) -> list
             "document_title": h["title"],
             "chunk_index": h["chunk"].chunk_index,
             "text": h["chunk"].text,
+            "heading_path": h["chunk"].heading_path,
+            "page_start": h["chunk"].page_start,
+            "page_end": h["chunk"].page_end,
             "score": round(h["score"], 4),
         }
         for h in ranked

@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.core.deps import DB, AdminCtx
 from app.features.knowledge import ingestion
-from app.features.knowledge.schemas import KnowledgeDocumentOut
+from app.features.knowledge.schemas import KnowledgeDocumentOut, VisibilityValue
 
 router = APIRouter()
 
@@ -18,6 +18,7 @@ class KnowledgeTextIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     content: str = Field(min_length=1)
     tags: list[str] = []
+    visibility: VisibilityValue = "customer_safe"
 
 
 @router.post("/documents/text", response_model=KnowledgeDocumentOut, status_code=status.HTTP_202_ACCEPTED)
@@ -31,4 +32,5 @@ async def create_text_document(body: KnowledgeTextIn, ctx: AdminCtx, db: DB):
         tags=body.tags,
         source_filename=None,
         created_by=ctx.user.id,
+        visibility=body.visibility,
     )

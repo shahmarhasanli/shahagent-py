@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, Computed, DateTime, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -17,6 +17,17 @@ class DocumentStatus:
     FAILED = "failed"  # see `error`; reprocess to try again
 
 
+class Visibility:
+    """Who a document's answers may reach."""
+
+    INTERNAL = "internal"  # staff only: never shown to customers, not used by the customer AI
+    CUSTOMER_SAFE = "customer_safe"  # the AI may use it when answering customers (default)
+    PUBLIC = "public"  # may be published as is (help pages); also used by the AI
+
+    ALL = (INTERNAL, CUSTOMER_SAFE, PUBLIC)
+    CUSTOMER_FACING = (CUSTOMER_SAFE, PUBLIC)
+
+
 class KnowledgeDocument(TenantOwned, Base):
     __tablename__ = "knowledge_documents"
 
@@ -25,6 +36,9 @@ class KnowledgeDocument(TenantOwned, Base):
     source_filename: Mapped[str | None] = mapped_column(String(300), nullable=True)
     mime_type: Mapped[str] = mapped_column(String(100), default="text/plain")
     tags: Mapped[list] = mapped_column(JSON, default=list)
+    visibility: Mapped[str] = mapped_column(
+        String(20), default=Visibility.CUSTOMER_SAFE, server_default=Visibility.CUSTOMER_SAFE
+    )
     status: Mapped[str] = mapped_column(String(20), default=DocumentStatus.UPLOADED)
     # Why the last ingestion failed, or a warning when it succeeded only partly. Shown to staff.
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -38,6 +52,8 @@ class KnowledgeDocument(TenantOwned, Base):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, server_default=func.now()
     )
     indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Text Claude read from scanned pages of the stored file: {"sha256": ..., "pages": {"3": "..."}}.
+    ocr_cache: Mapped[dict | None] = mapped_column(JSON, nullable=True, deferred=True)
 
     chunks: Mapped[list["KnowledgeChunk"]] = relationship(
         back_populates="document", cascade="all, delete-orphan", lazy="raise"
@@ -84,23 +100,27 @@ class KnowledgeChunk(TenantOwned, Base):
     document_id: Mapped[str] = mapped_column(ForeignKey("knowledge_documents.id", ondelete="CASCADE"), index=True)
     chunk_index: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
-    heading: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # Headings the chunk sits under, outermost first: "Prices › Vaccination".
+    heading_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Pages (PDF) or slides (PPTX) the chunk spans; null for formats without pages.
+    page_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    page_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # SHA-256 of the embedding input and the model that embedded it, so reindexing reuses vectors
+    # of unchanged chunks instead of paying for them again.
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     # Null when no embeddings provider is configured or embedding failed; keyword search still finds it.
     embedding: Mapped[list[float] | None] = mapped_column(
         Vector(get_settings().embedding_dimensions), nullable=True, deferred=True
     )
-    # Keyword vector, kept up to date by Postgres. 'simple' = no stemming, so EN, AZ and TR all work.
-    # Search ORs it with the document title, so it is scanned per workspace (via the tenant_id
-    # index) rather than through a GIN index. Fine at per-workspace sizes.
-    search_vector: Mapped[str] = mapped_column(
-        TSVECTOR,
-        Computed("to_tsvector('simple', coalesce(heading, '') || ' ' || text)", persisted=True),
-        deferred=True,
-    )
+    # Keyword vector written at ingestion from terms.index_terms: title and heading path weighted
+    # 'A', the text unweighted, each word with its AZ/TR folded form and stem (see terms.py).
+    search_vector: Mapped[str] = mapped_column(TSVECTOR, deferred=True)
 
     document: Mapped[KnowledgeDocument] = relationship(back_populates="chunks")
 
     __table_args__ = (
+        Index("ix_knowledge_chunks_search_vector", "search_vector", postgresql_using="gin"),
         Index(
             "ix_knowledge_chunks_embedding",
             "embedding",

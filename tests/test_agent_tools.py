@@ -168,7 +168,7 @@ async def test_tool_errors_are_structured(client, owner, fake_claude, monkeypatc
 
     real_search, failures = knowledge.search, {"left": 1}
 
-    async def flaky_search(db, query):
+    async def flaky_search(db, query, **_):
         if failures["left"]:
             failures["left"] -= 1
             raise OperationalError("SELECT", {}, Exception("database is locked"))

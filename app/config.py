@@ -50,9 +50,17 @@ class Settings(BaseSettings):
     # A job still "processing" after this long is assumed abandoned (crashed worker) and retried.
     knowledge_ingestion_lease_seconds: int = 600
 
+    # Chunk size and overlap in characters. Chunks follow headings and keep whole sentences.
     knowledge_chunk_chars: int = 1200
     knowledge_chunk_overlap: int = 150
     knowledge_top_k: int = 5
+
+    # Scanned PDF pages (images without a text layer) are read by Claude, billed to the
+    # workspace's AI budget. The model defaults to ai_model.
+    knowledge_ocr_enabled: bool = True
+    knowledge_ocr_max_pages: int = 20
+    knowledge_ocr_model: str | None = None
+    knowledge_ocr_effort: str = "low"
 
     # Embeddings for semantic knowledge search (Voyage AI). Without a key, search is keyword-only.
     voyage_api_key: str | None = None
