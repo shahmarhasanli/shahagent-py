@@ -33,6 +33,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
+from app.core import tracing
 from app.features.ai import llm
 from app.features.ai.tools import ToolContext, execute_tool, file_refund
 
@@ -107,10 +108,16 @@ async def run_tools(state: AgentState, runtime: Runtime[AgentRun]) -> AgentState
     results: list[BaseMessage] = []
     for call in last.tool_calls:
         started = time.perf_counter()
-        text, is_error = await execute_tool(ctx, call["name"], call["args"])
-        step = {"kind": "tool", "name": call["name"], "ms": _ms(started), "ok": not is_error}
-        if is_error:
-            step["error_category"] = _error_category(text)
+        attrs = {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": call["name"]}
+        if tracing.capture_content():
+            attrs["gen_ai.tool.call.arguments"] = tracing.content(call["args"])
+        with tracing.span(f"execute_tool {call['name']}", attrs) as current:
+            text, is_error = await execute_tool(ctx, call["name"], call["args"])
+            step = {"kind": "tool", "name": call["name"], "ms": _ms(started), "ok": not is_error}
+            current.set_attribute("ai.tool.ok", not is_error)
+            if is_error:
+                step["error_category"] = _error_category(text)
+                current.set_attribute("error.type", step["error_category"] or "tool_error")
         runtime.context.steps.append(step)
         results.append(ToolMessage(text, tool_call_id=call["id"], status="error" if is_error else "success"))
     update: AgentState = {"messages": results}
@@ -224,14 +231,15 @@ async def run_agent(
 ) -> AgentState:
     """Run the loop until it ends or pauses ("__interrupt__" in the result; needs a checkpointer).
     Raises what the model or a tool raised; `run.usage` keeps the tokens used until then."""
-    if checkpointer is None:
-        return await AGENT.ainvoke({"messages": messages, "calls": 0}, context=run, config=_config(run, None))
-    return await _GRAPH.compile(checkpointer=checkpointer).ainvoke(
-        {"messages": messages, "calls": 0},
-        context=run,
-        config=_config(run, thread_id),
-        durability="exit",  # one write when the run pauses or ends
-    )
+    with _agent_span(run, resumed=False):
+        if checkpointer is None:
+            return await AGENT.ainvoke({"messages": messages, "calls": 0}, context=run, config=_config(run, None))
+        return await _GRAPH.compile(checkpointer=checkpointer).ainvoke(
+            {"messages": messages, "calls": 0},
+            context=run,
+            config=_config(run, thread_id),
+            durability="exit",  # one write when the run pauses or ends
+        )
 
 
 async def resume_agent(
@@ -239,9 +247,22 @@ async def resume_agent(
 ) -> AgentState:
     """Continue a paused run with the staff decision (the approval step resets the call count)."""
     graph = _GRAPH.compile(checkpointer=checkpointer)
-    return await graph.ainvoke(
-        Command(resume=decision),
-        context=run,
-        config=_config(run, thread_id),
-        durability="exit",
+    with _agent_span(run, resumed=True):
+        return await graph.ainvoke(
+            Command(resume=decision),
+            context=run,
+            config=_config(run, thread_id),
+            durability="exit",
+        )
+
+
+def _agent_span(run: AgentRun, *, resumed: bool):
+    return tracing.span(
+        "invoke_agent",
+        {
+            "gen_ai.operation.name": "invoke_agent",
+            "gen_ai.provider.name": run.ref.provider,
+            "gen_ai.request.model": run.ref.model,
+            "ai.resumed": resumed,
+        },
     )

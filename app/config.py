@@ -10,6 +10,11 @@ class Settings(BaseSettings):
     # Logs: text (default) or json (one object per line), with request, workspace and run IDs.
     log_format: str = "text"
     log_level: str = "INFO"
+    # OpenTelemetry (app/core/tracing.py): traces go to this OTLP/HTTP endpoint when it is set and
+    # the observability group is installed. Content capture sends prompts and replies there too.
+    otel_exporter_otlp_endpoint: str | None = None
+    otel_service_name: str = "shahagent-py"
+    otel_capture_content: bool = False
     # PostgreSQL with the pgvector extension (docker compose up -d db starts one locally).
     database_url: str = "postgresql+asyncpg://shahagent:shahagent@localhost:5432/shahagent"
     # Apply Alembic migrations on startup. Turn off when a deploy step runs `alembic upgrade head`.

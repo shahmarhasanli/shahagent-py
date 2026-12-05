@@ -30,6 +30,7 @@ from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.runnables import Runnable
 
 from app.config import get_settings
+from app.core import tracing
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
@@ -491,6 +492,38 @@ class Reply:
         return text_of(self.message)
 
 
+def _model_span(ref: ModelRef, max_tokens: int, messages: list):
+    """A span per model call, with the GenAI semantic-convention attributes."""
+    attrs = {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.provider.name": ref.provider,
+        "gen_ai.request.model": ref.model,
+        "gen_ai.request.max_tokens": max_tokens,
+    }
+    if tracing.capture_content():
+        attrs["gen_ai.input.messages"] = tracing.content(
+            [{"role": getattr(m, "type", "user"), "content": getattr(m, "content", m)} for m in messages]
+        )
+    return tracing.span(f"chat {ref.model}", attrs)
+
+
+def _end_model_span(current, usage: TokenUsage, finish: str, message) -> None:
+    current.set_attributes(
+        {
+            # The convention's input count includes cached tokens.
+            "gen_ai.usage.input_tokens": usage.input + usage.cache_read + usage.cache_write,
+            "gen_ai.usage.output_tokens": usage.output,
+            "gen_ai.usage.cache_read.input_tokens": usage.cache_read,
+            "gen_ai.usage.cache_creation.input_tokens": usage.cache_write,
+            "gen_ai.response.finish_reasons": [finish],
+        }
+    )
+    if tracing.capture_content() and isinstance(message, AIMessage):
+        current.set_attribute(
+            "gen_ai.output.messages", tracing.content([{"role": "assistant", "content": message.content}])
+        )
+
+
 async def complete(
     ref: ModelRef,
     messages: list,
@@ -512,9 +545,12 @@ async def complete(
         thinking=thinking,
     )
     runnable = p.bind_tools(chat, tools or [])
-    message = await runnable.ainvoke(messages, **p.call_options(cache=cache))
-    finish = p.finish(message)
-    return Reply(message, finish, p.usage(message), p.refusal(message) if finish == REFUSED else None)
+    with _model_span(ref, max_tokens, messages) as current:
+        message = await runnable.ainvoke(messages, **p.call_options(cache=cache))
+        finish = p.finish(message)
+        reply = Reply(message, finish, p.usage(message), p.refusal(message) if finish == REFUSED else None)
+        _end_model_span(current, reply.usage, finish, message)
+    return reply
 
 
 async def structured(
@@ -525,8 +561,10 @@ async def structured(
     if not p.supports.structured_output:
         raise ValueError(f"{ref.provider} models can't return structured output here")
     chat = p.chat_model(ref.model, max_tokens=max_tokens, effort=effort if p.supports.effort else None)
-    out = await chat.with_structured_output(schema, method="json_schema", include_raw=True).ainvoke(messages)
-    usage = p.usage(out["raw"])
+    with _model_span(ref, max_tokens, messages) as current:
+        out = await chat.with_structured_output(schema, method="json_schema", include_raw=True).ainvoke(messages)
+        usage = p.usage(out["raw"])
+        _end_model_span(current, usage, p.finish(out["raw"]), out["raw"])
     if out.get("parsing_error") is not None or not isinstance(out.get("parsed"), dict):
         raise ValueError(f"The model didn't return the expected JSON: {out.get('parsing_error')}")
     return out["parsed"], usage

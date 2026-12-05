@@ -7,7 +7,8 @@ from fastapi.responses import FileResponse
 
 from app.config import get_settings
 from app.core.observability import RequestIdMiddleware, configure_logging
-from app.db import init_db
+from app.core.tracing import setup_tracing
+from app.db import engine, init_db
 from app.features import feature_routers, load_models, start_workers, stop_workers
 
 load_models()
@@ -40,6 +41,7 @@ app.add_middleware(
     expose_headers=["X-Request-Id"],
 )
 app.add_middleware(RequestIdMiddleware)  # outermost: every response gets the ID
+setup_tracing(app, engine)  # only with OTEL_EXPORTER_OTLP_ENDPOINT set
 
 for feature_router in feature_routers():
     app.include_router(feature_router, prefix="/api")

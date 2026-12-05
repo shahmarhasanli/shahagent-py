@@ -36,6 +36,13 @@ frontend = [
     "httpx>=0.27",
     "streamlit>=1.40",
 ]
+observability = [
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-instrumentation-fastapi>=0.67b1",
+    "opentelemetry-instrumentation-httpx>=0.67b1",
+    "opentelemetry-instrumentation-sqlalchemy>=0.67b1",
+    "opentelemetry-sdk>=1.46.1",
+]
 providers = [
     "langchain-deepseek>=1.2.1",
     "langchain-google-genai>=4.5.4",
@@ -48,6 +55,10 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
+filterwarnings = [
+    # FastAPI's own telemetry hook imports a module OpenTelemetry 1.46 deprecated; not our code.
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
+]
 
 [tool.uv]
 package = false
