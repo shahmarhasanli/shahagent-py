@@ -27,6 +27,10 @@ class AiRunOut(BaseModel):
     cache_write_tokens: int = 0
     billed_tokens: int = 0  # what the monthly token limit counts
     cost_usd: Decimal | None = None  # null: the model has no price
+    duration_ms: int = 0
+    model_calls: int = 0
+    finish: str | None = None  # tools | done | refused | truncated | paused
+    steps: list[dict] = []  # timed model calls, tools and approval waits
     tool_calls: list
     error: str | None
     purpose: str = "reply"  # reply | draft | knowledge_*

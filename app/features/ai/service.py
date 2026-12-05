@@ -243,9 +243,21 @@ async def record_usage(
     status: str = "completed",
     error: str | None = None,
     details: list | None = None,
+    duration_ms: int = 0,
+    model_calls: int = 0,
 ) -> None:
     """Store an AiRun that isn't a conversation reply (no conversation_id)."""
-    run = AiRun(purpose=purpose, provider=provider, model=model, status=status, tool_calls=details or [], error=error)
+    run = AiRun(
+        purpose=purpose,
+        provider=provider,
+        model=model,
+        status=status,
+        tool_calls=details or [],
+        error=error,
+        duration_ms=duration_ms,
+        model_calls=model_calls,
+        steps=[],
+    )
     add_usage(run, usage, batch=batch, cache_ttl=cache_ttl, billed=billed, cost=cost)
     async with tenant_session(tenant_id) as db:
         db.add(run)

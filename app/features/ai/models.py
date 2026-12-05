@@ -84,6 +84,11 @@ class AiRun(TenantOwned, Base):
     # reads and writes, halved for batches (llm.billed_tokens).
     billed_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True)  # null: model has no price
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    model_calls: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    finish: Mapped[str | None] = mapped_column(String(20), nullable=True)  # last normalised finish reason
+    # Timed steps: {"kind": "model" | "tool" | "approval", "ms", ...} (graph.AgentRun.steps).
+    steps: Mapped[list] = mapped_column(JSON, default=list)
     tool_calls: Mapped[list] = mapped_column(JSON, default=list)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The staff member a staff run (a draft) acted for; None for customer runs and background work.

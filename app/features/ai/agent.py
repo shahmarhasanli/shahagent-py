@@ -17,6 +17,7 @@ that member (their tools and the knowledge they may read), and posts nothing.
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -194,6 +195,9 @@ def _new_run(tenant_id: str, conversation_id: str | None, model: str, status: st
         cache_read_tokens=0,
         cache_write_tokens=0,
         billed_tokens=0,
+        duration_ms=0,
+        model_calls=0,
+        steps=[],
         tool_calls=[],
     )
 
@@ -396,6 +400,7 @@ async def _run_model(
     checkpointer = TenantCheckpointer(tenant_id) if approvals else None
     thread_id = f"run:{run.id}"
     reply_text = ""
+    started = time.perf_counter()
     try:
         system = llm.profile(ref.provider).system_message(p.system)
         out = await run_agent(
@@ -407,15 +412,25 @@ async def _run_model(
     if checkpointer is not None and run.status != APPROVAL_STATUS:
         await checkpointer.adelete_thread(thread_id)  # only paused runs keep their state
     add_usage(run, agent_run.usage)
+    add_timing(run, agent_run, started)
     run.tool_calls = ctx.log
     return run, reply_text, ctx
+
+
+def add_timing(run: AiRun, agent_run: AgentRun, started: float) -> None:
+    """Add this part of a run (the whole run, or a resumed part) to its duration and steps."""
+    run.duration_ms = (run.duration_ms or 0) + round((time.perf_counter() - started) * 1000)
+    run.model_calls = (run.model_calls or 0) + sum(1 for step in agent_run.steps if step["kind"] == "model")
+    run.finish = agent_run.finish or run.finish
+    run.steps = [*(run.steps or []), *agent_run.steps]
 
 
 def _finish(run: AiRun, out: dict, ctx: ToolContext) -> str:
     """Copy a finished or paused graph result onto the run; returns the reply text."""
     if out.get("__interrupt__"):
         run.status, run.error = APPROVAL_STATUS, None
-        ctx.pending_approval = out.get("approval")
+        approval = out.get("approval") or {}
+        ctx.pending_approval = {k: v for k, v in approval.items() if k != "requested_at"} or None
     else:
         run.status, run.error = out["status"], out.get("error")
     return out.get("reply", "")
@@ -564,6 +579,7 @@ async def decide_refund(
             refusal_fallback=s.ai_refusal_fallback,
         )
         broker.publish(f"conv:{conversation_id}", "typing", {"active": True})
+        started = time.perf_counter()
         try:
             decision = {"approve": approve, "note": note, "by": by_name}
             out = await resume_agent(agent_run, decision, checkpointer=checkpointer, thread_id=thread_id)
@@ -580,6 +596,7 @@ async def decide_refund(
             saved = await db.get(AiRun, run_id)
             saved.status, saved.error = run.status, run.error
             add_usage(saved, agent_run.usage)
+            add_timing(saved, agent_run, started)
             saved.tool_calls = ctx.log
             await db.commit()
             conversation = await get_conversation(db, conversation_id)

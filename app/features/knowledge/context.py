@@ -27,6 +27,7 @@ import asyncio
 import hashlib
 import inspect
 import logging
+import time
 from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage
@@ -158,15 +159,17 @@ async def write_contexts(
     ref = llm.ModelRef.parse(model)
     system = llm.profile(ref.provider).system_message([_document(title, document)], cache_ttl="5m")
     totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-    declined = 0
+    declined = calls = 0
     unavailable: Exception | None = None
+    started = time.perf_counter()
     gate = asyncio.Semaphore(max(1, s.knowledge_context_concurrency))
 
     async def one(i: int) -> None:
-        nonlocal declined, unavailable
+        nonlocal declined, unavailable, calls
         if unavailable is not None:
             return
         async with gate:
+            calls += 1
             try:
                 text, usage = await _context_for(system, chunks[i].text, ref)
             except Exception as e:
@@ -197,6 +200,8 @@ async def write_contexts(
                 model=ref.model,
                 usage=llm.TokenUsage(**totals),
                 details=[{"document_id": document_id, "chunks": len(missing), **totals}],
+                duration_ms=round((time.perf_counter() - started) * 1000),
+                model_calls=calls,
             )
 
     if unavailable is not None and not final_attempt:
@@ -256,12 +261,13 @@ async def collect_batch(tenant_id: str, document_id: str, state: dict) -> dict[s
         results = await results
     contexts: dict[str, str] = {}
     totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-    failed = 0
+    failed = succeeded = 0
     async for entry in results:
         if entry.result.type != "succeeded":
             failed += 1
             continue
         message = entry.result.message
+        succeeded += 1
         for key, value in _usage(message.usage).items():
             totals[key] += value
         text = _text(message)
@@ -278,5 +284,6 @@ async def collect_batch(tenant_id: str, document_id: str, state: dict) -> dict[s
             batch=True,  # half price
             cache_ttl="1h",
             details=[{"document_id": document_id, "batch_id": state["id"], "failed": failed, **totals}],
+            model_calls=succeeded,
         )
     return contexts

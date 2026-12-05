@@ -15,6 +15,7 @@ should have no answer, and search should come back empty (or the AI should say i
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -179,15 +180,17 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
     totals = llm.TokenUsage()
     # Answers and grading may use different providers and models, so each part is weighted and
     # priced as its own; the cost is None once any part has no price.
-    billed = 0
+    billed = calls = 0
     cost: Decimal | None = Decimal(0)
+    started = time.perf_counter()
 
     async def one(case: Case) -> Graded:
-        nonlocal billed, totals, cost
+        nonlocal billed, totals, cost, calls
         async with gate:
             answer, run = await ai.answer_for_eval(tenant_id, case.question)
             totals += llm.TokenUsage(run.input_tokens, run.output_tokens, run.cache_read_tokens, run.cache_write_tokens)
             billed += run.billed_tokens
+            calls += run.model_calls
             unused = run.billed_tokens == 0 and run.cost_usd is None
             cost = _plus(cost, Decimal(0) if unused else run.cost_usd)
             if run.status != "completed":
@@ -203,6 +206,7 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
                 return Graded(answer=answer, note=f"Not graded: {type(e).__name__}")
             totals += usage
             billed += llm.billed_tokens(judge.provider, usage)
+            calls += 1
             cost = _plus(cost, pricing.cost_usd(judge.provider, judge.model, usage))
             if case.expected_document_id is None:  # should say it doesn't know
                 passed = verdict["declines"]
@@ -222,6 +226,8 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
                 usage=totals,
                 billed=billed,
                 cost=cost,
+                duration_ms=round((time.perf_counter() - started) * 1000),
+                model_calls=calls,
                 details=[{"cases": min(len(cases), MAX_ANSWER_CASES)}],
             )
 

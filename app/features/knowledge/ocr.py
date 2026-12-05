@@ -14,6 +14,7 @@ a scan are kept.
 import asyncio
 import hashlib
 import logging
+import time
 from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage
@@ -84,6 +85,7 @@ async def read_scanned_pages(
     model = ref.model
     used = llm.TokenUsage()
     read_now: list[int] = []
+    started = time.perf_counter()
     unavailable: Exception | None = None
     try:
         for page in to_read:
@@ -114,6 +116,8 @@ async def read_scanned_pages(
                 model=model,
                 usage=used,
                 details=[{"document_id": document_id, "pages": read_now}],
+                duration_ms=round((time.perf_counter() - started) * 1000),
+                model_calls=len(read_now),
             )
             await _save_cache(tenant_id, document_id, sha, texts)
 
