@@ -49,6 +49,13 @@ Add a `Tool(name, description, _schema({...}), _<name>)` to `TOOLS`:
 If it needs a guard, write `async def <guard>(ctx, name, args) -> str | None` (return a message
 to block and redirect, `None` to allow) and add it to `PRE_TOOL_HOOKS`.
 
+If the action needs a staff decision first (like refunds above `AI_REFUND_AUTO_LIMIT`), don't
+block in the tool: have the guard set `ctx.pending_approval`, and let the graph's approval node
+pause with `interrupt()` (`app/features/ai/graph.py`) and do the action on resume.
+
+The schema is written once; `app/features/ai/llm.py` adapts it to each provider (OpenAI,
+DeepSeek, Gemini), so don't write provider-specific variants.
+
 ## 4. Test with fake Claude
 
 In `tests/test_agent_tools.py` use `fake_claude` and script turns with `response(...)` and
@@ -58,7 +65,8 @@ In `tests/test_agent_tools.py` use `fake_claude` and script turns with `response
 - the error path returns structured JSON with `error_category` and `is_retryable`,
 - a second workspace's data never shows up in the result.
 
-No real Claude calls in tests.
+No real Claude calls in tests. `fake_claude` sits under LangChain (it replaces the Anthropic
+client `llm.get_client` returns), so the real request building and reply parsing run.
 
 ## 5. Check
 

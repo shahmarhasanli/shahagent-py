@@ -286,6 +286,7 @@ members. What agents get is set per workspace: `GET`/`PUT /api/roles/base/agent`
 | `knowledge.read` / `knowledge.manage` | search and read the knowledge base / change and restrict it | ✓ / |
 | `ai.draft` / `ai.manage` | draft replies with AI / change AI settings and tool access | ✓ / |
 | `widgets.manage` | create and edit website chat widgets | |
+| `refunds.approve` | approve or decline refunds the AI may not file on its own | |
 | `members.manage`, `roles.manage` | add team members; manage roles and agent defaults (owners and admins only) | |
 
 Reading workspace setup (`GET /api/workspace`, members, roles, AI settings and usage, widgets)
@@ -341,7 +342,9 @@ app/
     roles/                permission catalog, custom roles, access grants for restricted items
     auth/                 register, login
     conversations/        conversations, messages, staff inbox
-    ai/                   agent loop, tools, settings, usage + budgets, run log
+    ai/                   llm.py (model layer, one profile per provider), graph.py (agent loop
+                          as a LangGraph graph), checkpoints.py (paused runs), tools, settings,
+                          usage + budgets, run log, refund approvals
     knowledge/            ingestion queue + worker, stored files, parsing, structured chunking,
                           AZ/TR keyword terms, scanned pages via Claude, embeddings, hybrid search,
                           reranking, passage shaping, retrieval log, contextual
@@ -396,16 +399,65 @@ When a customer message arrives, a background task runs `agent.respond`:
 - It skips the reply if AI is disabled for the workspace, muted for the conversation, the
   latest customer message already has a reply, or the monthly token budget is spent.
   A per-conversation lock stops double replies.
-- It holds no database connection while Claude is generating: it reads what it needs in one
+- It holds no database connection while the model is generating: it reads what it needs in one
   short session, each tool opens its own, and the result is saved in another. If staff take over
   during generation, the AI's reply is discarded.
-- It maps history to Claude turns. Staff messages are labelled `[Staff]`. Internal notes and
+- It maps history to model turns. Staff messages are labelled `[Staff]`. Internal notes and
   system messages are never sent to the model.
-- It calls the Messages API with strict tool schemas, `output_config.effort`, prompt caching, and
-  server-side refusal fallback. It loops while Claude calls tools.
+- The loop is a LangGraph graph (`app/features/ai/graph.py`): model → tools → model until the
+  model answers, refuses or reaches `AI_MAX_TOOL_ITERATIONS`. Tools run through `execute_tool`, so
+  the pre-tool hooks apply to every call. With Claude it uses strict tool schemas, `effort`,
+  prompt caching and server-side refusal fallback; other providers get what they support (below).
 - It saves the reply, pushes it over SSE to the widget and the inbox, and records an `AiRun`
-  with tokens, tool calls and errors (`GET /api/ai/conversations/{id}/runs`).
-- If Claude refuses, the conversation goes to a human instead of leaving the customer with no reply.
+  with provider, model, tokens, tool calls and errors (`GET /api/ai/conversations/{id}/runs`).
+- If the model refuses, the conversation goes to a human instead of leaving the customer with no
+  reply.
+
+### Model providers
+
+Every model call (agent, drafts, eval judge, contextual retrieval, scanned pages) goes through
+`app/features/ai/llm.py`, built on LangChain. Claude is the default and always available. OpenAI,
+DeepSeek and Gemini are offered when their package is installed and their key is set:
+
+```powershell
+uv sync --group providers      # langchain-openai, langchain-deepseek, langchain-google-genai
+```
+
+Set `OPENAI_API_KEY`, `DEEPSEEK_API_KEY` and/or `GOOGLE_API_KEY` in `.env`. `AI_PROVIDER` (default
+`anthropic`) is the server default. A workspace picks its own with `PATCH /api/ai/settings
+{"provider": "openai", "model": "..."}` (a model is required for a non-default provider; 422 when
+the provider isn't available here). `GET /api/ai/settings` lists the available `providers`; the AI
+page has a picker. The token budget counts tokens the same way for every provider.
+
+| | Claude | OpenAI | DeepSeek | Gemini |
+|---|---|---|---|---|
+| Effort | ✓ | ✓ (reasoning effort) | | ✓ (thinking level) |
+| Strict tool schemas | ✓ | ✓ | | converted (`anyOf` nullables) |
+| Prompt caching | explicit | automatic | automatic | implicit |
+| Refusal fallback | ✓ | | | |
+| Scanned PDF pages | ✓ | ✓ | skipped, `error` says why | ✓ |
+| Eval judge (structured output) | ✓ | ✓ | | ✓ |
+| Context batches (half price) | ✓ | live calls | live calls | live calls |
+
+LangSmith tracing stays off unless `LANGSMITH_TRACING_ENABLED=true`, because it sends
+conversations to an outside service.
+
+### Refund approval
+
+A refund above `AI_REFUND_AUTO_LIMIT` waits for a team member instead of going to a human:
+
+1. The AI writes a holding reply in the customer's language, and the graph pauses with
+   LangGraph's `interrupt()`. The run is `awaiting_approval`, and the inbox shows an Approve /
+   Decline card (an internal note with `meta.event = refund_approval`).
+2. `POST /api/ai/runs/{run_id}/approval {"approve": true, "note": "..."}` (needs `refunds.approve`)
+   resumes the run: an approved refund is filed, and the AI tells the customer either way. A second
+   decision gets 409; another workspace's run 404.
+3. After `AI_APPROVAL_TTL_HOURS` (48) the approval expires: the next decision attempt gets 409 and
+   the conversation goes to a human. Expiry is checked when someone decides, not by a sweep.
+
+The paused state is saved in two tenant-owned tables (`app/features/ai/checkpoints.py`) and deleted
+once the run finishes. A resumed run continues from where it paused, so it doesn't see customer
+messages sent while it waited. `AI_REFUND_APPROVALS=false` restores the old handoff.
 
 To add a tool, write a handler in `app/features/ai/tools.py` and register it in `TOOLS`
 with its `audiences` (`customer`, `staff`) and, for staff runs, the `permissions` a team member
@@ -451,8 +503,9 @@ page, "AI tools".
 - `PRE_TOOL_HOOKS` run before every tool call and enforce rules in code, not in the prompt:
   - `require_verified_customer`: `request_refund` is blocked until `verify_customer` has passed in
     this conversation.
-  - `refund_limit`: refunds above `AI_REFUND_AUTO_LIMIT` (default 100) are not filed. The
-    conversation goes to a human with a structured note (reason, request, verified or not, next step).
+  - `refund_limit`: refunds above `AI_REFUND_AUTO_LIMIT` (default 100) are not filed by the AI.
+    They wait for staff approval (above), or with `AI_REFUND_APPROVALS=false` the conversation goes
+    to a human with a structured note (reason, request, verified or not, next step).
 - `verify_customer` needs both the email and the phone on file to match. Email alone isn't enough,
   because the widget links visitors to a contact by the email they type. Details the AI saved from
   the chat are marked `unverified_fields` on the contact and never count, and the AI can't replace
