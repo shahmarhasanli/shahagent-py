@@ -23,6 +23,8 @@ class AiRunOut(BaseModel):
     input_tokens: int
     output_tokens: int
     cache_read_tokens: int
+    cache_write_tokens: int = 0
+    billed_tokens: int = 0  # what the monthly token limit counts
     tool_calls: list
     error: str | None
     purpose: str = "reply"  # reply | draft | knowledge_*

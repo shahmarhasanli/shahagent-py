@@ -90,6 +90,16 @@ class TokenUsage:
 
 
 @dataclass(frozen=True)
+class CacheWeights:
+    """What a cached input token costs, in uncached input tokens. Used for the token budget, so
+    every provider and purpose is counted the same way; money cost uses the real prices."""
+
+    read: float = 1.0
+    write_5m: float = 1.0
+    write_1h: float = 1.0
+
+
+@dataclass(frozen=True)
 class Supports:
     effort: bool = False
     strict_tools: bool = False
@@ -136,6 +146,7 @@ def describe(e: BaseException) -> str:
 class ProviderProfile:
     name: str
     supports: Supports
+    cache_weights = CacheWeights()
 
     def available(self) -> bool:
         raise NotImplementedError
@@ -207,6 +218,7 @@ _ANTHROPIC_FINISH = {"tool_use": TOOLS, "refusal": REFUSED, "pause_turn": PAUSED
 
 class AnthropicProfile(ProviderProfile):
     name = "anthropic"
+    cache_weights = CacheWeights(read=0.1, write_5m=1.25, write_1h=2.0)
     supports = Supports(
         effort=True,
         strict_tools=True,
@@ -313,6 +325,7 @@ class OpenAIProfile(ProviderProfile):
     """OpenAI Chat Completions. Prompt caching is automatic; refusals come back as `refusal`."""
 
     name = "openai"
+    cache_weights = CacheWeights(read=0.1)  # automatic caching: no write surcharge
     supports = Supports(effort=True, strict_tools=True, pdf_input=True, structured_output=True)
 
     def available(self) -> bool:
@@ -340,6 +353,7 @@ class DeepSeekProfile(ProviderProfile):
     is automatic. No PDF input, and JSON-schema output isn't offered."""
 
     name = "deepseek"
+    cache_weights = CacheWeights(read=0.1)
     supports = Supports()
 
     def available(self) -> bool:
@@ -380,6 +394,7 @@ class GeminiProfile(ProviderProfile):
     blocks count as refusals."""
 
     name = "gemini"
+    cache_weights = CacheWeights(read=0.25)  # implicit caching discount
     supports = Supports(effort=True, pdf_input=True, structured_output=True)
 
     def available(self) -> bool:
@@ -409,6 +424,16 @@ PROFILES: dict[str, ProviderProfile] = {
     p.name: p for p in (AnthropicProfile(), OpenAIProfile(), DeepSeekProfile(), GeminiProfile())
 }
 KNOWN_PROVIDERS = set(PROFILES)
+
+
+def billed_tokens(provider: str, usage: TokenUsage, *, batch: bool = False, cache_ttl: str = "5m") -> int:
+    """Tokens counted against the token budget: output plus input weighted the way the provider
+    bills cache reads and writes, halved for batch jobs."""
+    p = PROFILES.get(provider)
+    w = p.cache_weights if p else CacheWeights()
+    write = w.write_1h if cache_ttl == "1h" else w.write_5m
+    total = usage.input + usage.output + usage.cache_read * w.read + usage.cache_write * write
+    return round(total * (0.5 if batch else 1.0))
 
 
 def available_providers() -> list[str]:

@@ -75,6 +75,10 @@ class AiRun(TenantOwned, Base):
     input_tokens: Mapped[int] = mapped_column(Integer, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0)
     cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # What the token budget counts: output plus input weighted the way the provider bills cache
+    # reads and writes, halved for batches (llm.billed_tokens).
+    billed_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     tool_calls: Mapped[list] = mapped_column(JSON, default=list)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The staff member a staff run (a draft) acted for; None for customer runs and background work.

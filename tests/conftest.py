@@ -152,7 +152,7 @@ def tool_block(id_, name, input_):
     return {"type": "tool_use", "id": id_, "name": name, "input": input_}
 
 
-def response(content, stop_reason="end_turn", stop_details=None, cache_read=0):
+def response(content, stop_reason="end_turn", stop_details=None, cache_read=0, cache_write=0):
     from anthropic.types.beta import BetaMessage
 
     return BetaMessage.model_validate(
@@ -165,7 +165,12 @@ def response(content, stop_reason="end_turn", stop_details=None, cache_read=0):
             "stop_reason": stop_reason,
             "stop_sequence": None,
             "stop_details": stop_details,
-            "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": cache_read},
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_input_tokens": cache_read,
+                "cache_creation_input_tokens": cache_write,
+            },
         }
     )
 

@@ -32,7 +32,7 @@ from app.features.ai import llm
 from app.features.ai.checkpoints import TenantCheckpointer
 from app.features.ai.graph import AgentRun, resume_agent, run_agent
 from app.features.ai.models import AiRun, RunPurpose
-from app.features.ai.service import get_ai_settings, monthly_usage, workspace_model
+from app.features.ai.service import add_usage, get_ai_settings, monthly_usage, workspace_model
 from app.features.ai.tools import (
     EVENT_REFUND_APPROVAL,
     EVENT_REFUND_DECIDED,
@@ -191,6 +191,8 @@ def _new_run(tenant_id: str, conversation_id: str | None, model: str, status: st
         input_tokens=0,
         output_tokens=0,
         cache_read_tokens=0,
+        cache_write_tokens=0,
+        billed_tokens=0,
         tool_calls=[],
     )
 
@@ -401,8 +403,7 @@ async def _run_model(
         _failed(run, e, conversation_id)
     if checkpointer is not None and run.status != APPROVAL_STATUS:
         await checkpointer.adelete_thread(thread_id)  # only paused runs keep their state
-    usage = agent_run.usage
-    run.input_tokens, run.output_tokens, run.cache_read_tokens = usage.input, usage.output, usage.cache_read
+    add_usage(run, agent_run.usage)
     run.tool_calls = ctx.log
     return run, reply_text, ctx
 
@@ -575,9 +576,7 @@ async def decide_refund(
         async with tenant_session(tenant_id) as db:
             saved = await db.get(AiRun, run_id)
             saved.status, saved.error = run.status, run.error
-            saved.input_tokens += agent_run.usage.input
-            saved.output_tokens += agent_run.usage.output
-            saved.cache_read_tokens += agent_run.usage.cache_read
+            add_usage(saved, agent_run.usage)
             saved.tool_calls = ctx.log
             await db.commit()
             conversation = await get_conversation(db, conversation_id)

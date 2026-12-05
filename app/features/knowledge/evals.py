@@ -174,26 +174,29 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
         raise EvalBudgetExceeded
     s = get_settings()
     gate = asyncio.Semaphore(max(1, s.knowledge_eval_concurrency))
-    totals = {"input": 0, "output": 0}
+    judge = llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model)
+    totals = llm.TokenUsage()
+    billed = 0  # answers and grading may use different providers, so each is weighted as its own
 
     async def one(case: Case) -> Graded:
+        nonlocal billed, totals
         async with gate:
             answer, run = await ai.answer_for_eval(tenant_id, case.question)
-            totals["input"] += run.input_tokens
-            totals["output"] += run.output_tokens
+            totals += llm.TokenUsage(run.input_tokens, run.output_tokens, run.cache_read_tokens, run.cache_write_tokens)
+            billed += run.billed_tokens
             if run.status != "completed":
                 return Graded(answer=answer or None, passed=False, note=run.error or run.status)
             if not case.expected_facts and case.expected_document_id:
                 return Graded(answer=answer)  # nothing to grade against
             try:
-                verdict, tokens_in, tokens_out = await _judge(case, answer)
+                verdict, usage = await _judge(case, answer)
             except Exception as e:
                 if not (llm.is_model_error(e) or isinstance(e, ValueError)):
                     raise
                 log.warning("Grading eval case %s failed", case.id, exc_info=True)
                 return Graded(answer=answer, note=f"Not graded: {type(e).__name__}")
-            totals["input"] += tokens_in
-            totals["output"] += tokens_out
+            totals += usage
+            billed += llm.billed_tokens(judge.provider, usage)
             if case.expected_document_id is None:  # should say it doesn't know
                 passed = verdict["declines"]
             else:
@@ -203,19 +206,19 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
     try:
         return list(await asyncio.gather(*(one(c) for c in cases[:MAX_ANSWER_CASES])))
     finally:
-        if totals["input"] or totals["output"]:
+        if billed or totals.input or totals.output:
             await ai.record_usage(
                 tenant_id,
                 purpose=RunPurpose.KNOWLEDGE_EVAL,
-                provider=llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model).provider,
-                model=llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model).model,
-                input_tokens=totals["input"],
-                output_tokens=totals["output"],
+                provider=judge.provider,
+                model=judge.model,
+                usage=totals,
+                billed=billed,
                 details=[{"cases": min(len(cases), MAX_ANSWER_CASES)}],
             )
 
 
-async def _judge(case: Case, answer: str) -> tuple[dict, int, int]:
+async def _judge(case: Case, answer: str) -> tuple[dict, llm.TokenUsage]:
     s = get_settings()
     facts = case.expected_facts or ["(none: the knowledge base has no answer to this question)"]
     prompt = JUDGE_PROMPT.format(
@@ -228,7 +231,7 @@ async def _judge(case: Case, answer: str) -> tuple[dict, int, int]:
         max_tokens=4000,
         effort=s.knowledge_eval_judge_effort,
     )
-    return verdict, usage.input, usage.output
+    return verdict, usage
 
 
 # ---------- tuning ----------

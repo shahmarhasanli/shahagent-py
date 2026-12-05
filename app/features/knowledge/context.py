@@ -58,12 +58,6 @@ def chunk_key(heading_path: str | None, text: str) -> str:
     return hashlib.sha256(f"{heading_path or ''}\x00{text}".encode()).hexdigest()
 
 
-def _billed_input(totals: dict[str, int], cache_write_weight: float) -> int:
-    """Input tokens weighted the way they are billed: cache reads at a tenth, cache writes at
-    1.25x (5-minute cache) or 2x (1-hour cache)."""
-    return totals["input"] + round(totals["cache_write"] * cache_write_weight) + totals["cache_read"] // 10
-
-
 def _document(title: str, document: str) -> str:
     s = get_settings()
     if len(document) > s.knowledge_context_document_chars:
@@ -201,9 +195,7 @@ async def write_contexts(
                 purpose=RunPurpose.KNOWLEDGE_CONTEXT,
                 provider=ref.provider,
                 model=ref.model,
-                # Cache reads are billed at a tenth of the input price, so they count a tenth here.
-                input_tokens=_billed_input(totals, 1.25),
-                output_tokens=totals["output"],
+                usage=llm.TokenUsage(**totals),
                 details=[{"document_id": document_id, "chunks": len(missing), **totals}],
             )
 
@@ -282,8 +274,9 @@ async def collect_batch(tenant_id: str, document_id: str, state: dict) -> dict[s
             purpose=RunPurpose.KNOWLEDGE_CONTEXT,
             provider="anthropic",  # batches are Claude's
             model=state["model"],
-            input_tokens=_billed_input(totals, 2.0) // 2,
-            output_tokens=totals["output"] // 2,
+            usage=llm.TokenUsage(**totals),
+            batch=True,  # half price
+            cache_ttl="1h",
             details=[{"document_id": document_id, "batch_id": state["id"], "failed": failed, **totals}],
         )
     return contexts

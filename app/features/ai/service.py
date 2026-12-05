@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.core.tenancy import session_tenant, tenant_session
 from app.db import new_id
+from app.features.ai import llm
 from app.features.ai.models import AiProviderUsage, AiRun, TenantAiSettings
 
 log = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ async def monthly_usage(db: AsyncSession, settings: TenantAiSettings) -> Usage:
     tokens, runs = (
         await db.execute(
             select(
-                func.coalesce(func.sum(AiRun.input_tokens + AiRun.output_tokens), 0),
+                func.coalesce(func.sum(AiRun.billed_tokens), 0),
                 func.count(AiRun.id),
             ).where(AiRun.created_at >= start)
         )
@@ -121,33 +122,39 @@ def workspace_model(settings: TenantAiSettings) -> str:
         return str(llm.ModelRef.parse(settings.model or s.ai_model, settings.provider))
 
 
+def add_usage(
+    run: AiRun, usage: llm.TokenUsage, *, batch: bool = False, cache_ttl: str = "5m", billed: int | None = None
+) -> None:
+    """Add a model call's tokens to a run: the raw counts, and `billed_tokens` (what the token
+    budget counts) weighted by the run's provider unless `billed` is given."""
+    run.input_tokens = (run.input_tokens or 0) + usage.input
+    run.output_tokens = (run.output_tokens or 0) + usage.output
+    run.cache_read_tokens = (run.cache_read_tokens or 0) + usage.cache_read
+    run.cache_write_tokens = (run.cache_write_tokens or 0) + usage.cache_write
+    if billed is None:
+        billed = llm.billed_tokens(run.provider or "", usage, batch=batch, cache_ttl=cache_ttl)
+    run.billed_tokens = (run.billed_tokens or 0) + billed
+
+
 async def record_usage(
     tenant_id: str,
     *,
     purpose: str,
     model: str,
     provider: str | None = None,
-    input_tokens: int,
-    output_tokens: int,
+    usage: llm.TokenUsage,
+    batch: bool = False,
+    cache_ttl: str = "5m",
+    billed: int | None = None,
     status: str = "completed",
     error: str | None = None,
     details: list | None = None,
 ) -> None:
     """Store an AiRun that isn't a conversation reply (no conversation_id)."""
+    run = AiRun(purpose=purpose, provider=provider, model=model, status=status, tool_calls=details or [], error=error)
+    add_usage(run, usage, batch=batch, cache_ttl=cache_ttl, billed=billed)
     async with tenant_session(tenant_id) as db:
-        db.add(
-            AiRun(
-                purpose=purpose,
-                provider=provider,
-                model=model,
-                status=status,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cache_read_tokens=0,
-                tool_calls=details or [],
-                error=error,
-            )
-        )
+        db.add(run)
         await db.commit()
 
 
