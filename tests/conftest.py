@@ -97,11 +97,14 @@ def ingest():
 
 @pytest.fixture
 def add_knowledge(client, owner, ingest):
-    """Add a text document and index it, for tests that just need searchable knowledge."""
+    """Add a text document the AI may use with customers and index it, for tests that just need
+    searchable knowledge. (New documents are staff-only unless a visibility is given.)"""
 
-    async def add(title: str, content: str, headers: dict | None = None) -> dict:
+    async def add(title: str, content: str, headers: dict | None = None, visibility: str = "customer_safe") -> dict:
         r = await client.post(
-            "/api/knowledge/documents/text", headers=headers or owner, json={"title": title, "content": content}
+            "/api/knowledge/documents/text",
+            headers=headers or owner,
+            json={"title": title, "content": content, "visibility": visibility},
         )
         assert r.status_code == 202, r.text
         await ingest()

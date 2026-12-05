@@ -119,11 +119,19 @@ document, so reprocessing doesn't pay again. Settings: `KNOWLEDGE_OCR_ENABLED` (
 
 ### Visibility
 
-Each document has a `visibility`: `internal` (staff only), `customer_safe` (the default: the AI may
-use it with customers) or `public` (may also be published as is). The customer-facing AI only
-searches `customer_safe` and `public` documents. Staff search everything; `GET
-/api/knowledge/search?audience=customer` shows what customers' AI would find. Change it, the
-title or the tags with `PATCH /api/knowledge/documents/{id}`; visibility applies at once.
+Each document has a `visibility`:
+
+- `internal`: staff only. **The default for new documents**, as in ShahAgent-BE, so nothing reaches
+  customers until someone chooses that ("Staff only" in the staff app).
+- `customer_safe`: the AI may use it when answering customers ("AI can use with customers").
+- `public`: accepted by the API for parity with ShahAgent-BE and a future publishing feature, but
+  today it behaves exactly like `customer_safe`. The staff app offers it only for documents that
+  already have it.
+
+The customer-facing AI only searches `customer_safe` and `public` documents. Staff search
+everything; `GET /api/knowledge/search?audience=customer` shows what customers' AI would find.
+Change it, the title or the tags with `PATCH /api/knowledge/documents/{id}`; visibility applies at
+once. Existing documents kept their visibility when the default changed (migration 0007).
 
 ### Knowledge search
 
@@ -246,7 +254,8 @@ and other ingestion settings need a re-index per value, so they aren't tuned thi
 1. `POST /api/auth/register` creates a user and a workspace and returns a token plus workspace ids.
 2. Send `Authorization: Bearer <token>` and `X-Tenant-Id: <workspace id>` on every staff call.
 3. `POST /api/knowledge/documents/text` (or `/upload` for PDF, DOCX, XLSX, PPTX, HTML, TXT, MD, CSV
-   or JSON) adds knowledge, with an optional `visibility`. It answers 202 and indexes in the
+   or JSON) adds knowledge. Pass `visibility: customer_safe` for documents the AI may use with
+   customers; the default is `internal` (staff only). It answers 202 and indexes in the
    background; `GET /api/knowledge/documents` shows the status.
 4. `PATCH /api/ai/settings` sets the business prompt, assistant name, model, effort and monthly
    token limit. `GET /api/ai/usage` shows this month's token use.

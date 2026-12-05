@@ -18,7 +18,7 @@ class KnowledgeTextIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     content: str = Field(min_length=1)
     tags: list[str] = []
-    visibility: VisibilityValue = "customer_safe"
+    visibility: VisibilityValue = "internal"  # staff only until someone lets the AI use it
 
 
 @router.post("/documents/text", response_model=KnowledgeDocumentOut, status_code=status.HTTP_202_ACCEPTED)

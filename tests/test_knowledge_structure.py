@@ -243,6 +243,21 @@ async def test_changing_visibility_applies_at_once(client, owner, add_knowledge)
     assert await _search(client, owner, "rabies", audience="customer") == []
 
 
+async def test_new_documents_are_staff_only_until_the_ai_may_use_them(client, owner, ingest):
+    r = await client.post(
+        "/api/knowledge/documents/text", headers=owner, json={"title": "Prices", "content": "Rabies costs 40 AZN."}
+    )
+    assert r.status_code == 202 and r.json()["visibility"] == "internal"
+    await ingest()
+    assert await _search(client, owner, "rabies", audience="customer") == []
+    assert [h["document_title"] for h in await _search(client, owner, "rabies")] == ["Prices"]
+
+    r = await client.patch(
+        f"/api/knowledge/documents/{r.json()['id']}", headers=owner, json={"visibility": "customer_safe"}
+    )
+    assert [h["document_title"] for h in await _search(client, owner, "rabies", audience="customer")] == ["Prices"]
+
+
 async def test_other_workspace_cannot_edit_a_document(client, owner, add_knowledge):
     doc = await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
     other = await _second_workspace(client)

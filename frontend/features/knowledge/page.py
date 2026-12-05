@@ -7,7 +7,9 @@ from features.knowledge import api
 # Documents in these states are still being indexed in the background; the list refreshes itself.
 PENDING = ("uploaded", "processing")
 STATUS_COLOR = {"uploaded": "blue", "processing": "orange", "ready": "green", "failed": "red"}
-VISIBILITIES = ("customer_safe", "public", "internal")
+# Staff choose between two levels. "public" behaves like customer_safe today; it is only offered
+# for a document that already has it, so editing that document doesn't change it silently.
+VISIBILITIES = ("internal", "customer_safe")
 VISIBILITY_COLOR = {"internal": "gray", "customer_safe": "violet", "public": "green"}
 FILE_TYPES = ["pdf", "docx", "xlsx", "pptx", "html", "htm", "txt", "md", "csv", "json"]
 
@@ -16,11 +18,12 @@ def _tags(raw: str) -> list[str]:
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
-def _visibility_select(key: str, current: str = "customer_safe") -> str:
+def _visibility_select(key: str, current: str = "internal") -> str:
+    options = (*VISIBILITIES, current) if current not in VISIBILITIES else VISIBILITIES
     return st.selectbox(
         t("visibility"),
-        VISIBILITIES,
-        index=VISIBILITIES.index(current),
+        options,
+        index=options.index(current),
         format_func=lambda v: t(f"visibility_{v}"),
         help=t("visibility_help"),
         key=key,
@@ -61,7 +64,7 @@ def _edit_popover(d: dict, column) -> None:
     with column.popover(t("edit")), st.form(f"edit_{d['id']}"):
         title = st.text_input(t("title"), value=d["title"])
         tags = st.text_input(t("tags"), value=", ".join(d["tags"]), help=t("tags_help"))
-        visibility = _visibility_select(f"vis_{d['id']}", d.get("visibility", "customer_safe"))
+        visibility = _visibility_select(f"vis_{d['id']}", d.get("visibility", "internal"))
         if st.form_submit_button(t("save"), type="primary"):
             changes = {"title": title.strip() or d["title"], "tags": _tags(tags), "visibility": visibility}
             if call(api.update_document, d["id"], **changes, success=t("saved")):
@@ -71,7 +74,7 @@ def _edit_popover(d: dict, column) -> None:
 def _document_row(d: dict, admin: bool) -> None:
     c1, c2, c3, c4 = st.columns([6, 1, 1, 1], vertical_alignment="center")
     status = d["status"]
-    visibility = d.get("visibility", "customer_safe")
+    visibility = d.get("visibility", "internal")
     c1.markdown(
         f"**{d['title']}** · :{STATUS_COLOR.get(status, 'gray')}[{t(f'doc_status_{status}')}]"
         f" · :{VISIBILITY_COLOR[visibility]}-badge[{t(f'visibility_{visibility}')}]  \n"

@@ -109,7 +109,7 @@ async def create_document(
     tags: list[str],
     source_filename: str | None,
     created_by: str | None,
-    visibility: str = Visibility.CUSTOMER_SAFE,
+    visibility: str = Visibility.INTERNAL,
 ) -> KnowledgeDocument:
     """Store the file and queue it for indexing. Raises ValueError for an unsupported file type."""
     parsing.ensure_supported(filename, mime_type)

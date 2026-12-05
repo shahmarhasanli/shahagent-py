@@ -26,7 +26,7 @@ async def upload_document(
     file: UploadFile = File(...),
     title: str | None = Form(None),
     tags: str = Form("[]", description='JSON array, e.g. ["pricing"]'),
-    visibility: str = Form(Visibility.CUSTOMER_SAFE, description="internal, customer_safe or public"),
+    visibility: str = Form(Visibility.INTERNAL, description="internal (default), customer_safe or public"),
 ):
     if visibility not in Visibility.ALL:
         raise HTTPException(

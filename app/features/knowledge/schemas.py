@@ -5,8 +5,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-# Who a document's answers may reach: internal = staff only; customer_safe = the AI may use it with
-# customers; public = may also be published as is. The customer AI searches customer_safe + public.
+# Who a document's answers may reach: internal = staff only (the default for new documents);
+# customer_safe = the AI may use it with customers. public currently behaves like customer_safe
+# (kept for parity with ShahAgent-BE). The customer AI searches customer_safe + public.
 VisibilityValue = Literal["internal", "customer_safe", "public"]
 
 
