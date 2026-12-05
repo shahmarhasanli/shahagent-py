@@ -40,6 +40,10 @@ class IngestionWorker:
 
     async def _loop(self) -> None:
         poll = get_settings().knowledge_worker_poll_seconds
+        try:  # documents built with an older index, embedding model or context setting
+            await ingestion.queue_outdated_documents()
+        except Exception:
+            log.exception("Could not queue outdated knowledge documents")
         while True:
             self._wake.clear()
             try:

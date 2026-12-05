@@ -1,12 +1,17 @@
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.tenancy import session_tenant, tenant_session
-from app.features.ai.models import AiRun, TenantAiSettings
+from app.db import new_id
+from app.features.ai.models import AiProviderUsage, AiRun, TenantAiSettings
+
+log = logging.getLogger(__name__)
 
 
 async def get_ai_settings(db: AsyncSession, tenant_id: str | None = None) -> TenantAiSettings:
@@ -97,3 +102,52 @@ async def record_usage(
             )
         )
         await db.commit()
+
+
+# ---------- other providers' tokens (Voyage embeddings and reranking) ----------
+
+
+async def record_provider_usage(tenant_id: str, *, purpose: str, model: str, tokens: int, requests: int = 1) -> None:
+    """Add to today's total for this purpose and model. Best effort: never fails the caller."""
+    if tokens <= 0 and requests <= 0:
+        return
+    statement = pg_insert(AiProviderUsage).values(
+        id=new_id(),
+        tenant_id=tenant_id,
+        day=datetime.now(UTC).date(),
+        purpose=purpose,
+        model=model,
+        tokens=tokens,
+        requests=requests,
+    )
+    statement = statement.on_conflict_do_update(
+        constraint="uq_ai_provider_usage_day",
+        set_={
+            "tokens": AiProviderUsage.tokens + statement.excluded.tokens,
+            "requests": AiProviderUsage.requests + statement.excluded.requests,
+        },
+    )
+    try:
+        async with tenant_session(tenant_id) as db:
+            await db.execute(statement)
+            await db.commit()
+    except Exception:
+        log.warning("Could not record %s usage", purpose, exc_info=True)
+
+
+async def monthly_provider_usage(db: AsyncSession) -> list[dict]:
+    """This month's embedding and rerank totals for the session's workspace, per purpose and model."""
+    rows = (
+        await db.execute(
+            select(
+                AiProviderUsage.purpose,
+                AiProviderUsage.model,
+                func.sum(AiProviderUsage.tokens),
+                func.sum(AiProviderUsage.requests),
+            )
+            .where(AiProviderUsage.day >= month_start().date())
+            .group_by(AiProviderUsage.purpose, AiProviderUsage.model)
+            .order_by(AiProviderUsage.purpose, AiProviderUsage.model)
+        )
+    ).all()
+    return [{"purpose": p, "model": m, "tokens": int(t), "requests": int(r)} for p, m, t, r in rows]

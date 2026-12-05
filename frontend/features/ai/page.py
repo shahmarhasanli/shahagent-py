@@ -18,6 +18,21 @@ def _usage() -> None:
     c3.metric(t("runs_this_month"), usage["runs"])
     if limit:
         st.progress(min(usage["tokens_used"] / limit, 1.0), text=t("since", date=fmt_time(usage["month_start"])[:10]))
+    providers = usage.get("provider_usage") or []
+    if providers:
+        st.caption(t("provider_usage_help"))
+        st.dataframe(
+            [
+                {
+                    t("purpose"): t(f"provider_purpose_{row['purpose']}"),
+                    t("model"): row["model"],
+                    t("tokens"): row["tokens"],
+                    t("requests"): row["requests"],
+                }
+                for row in providers
+            ],
+            hide_index=True,
+        )
 
 
 def _settings_form(s: dict, admin: bool) -> None:

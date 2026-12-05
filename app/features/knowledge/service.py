@@ -37,12 +37,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.core.tenancy import session_tenant, tenant_session
 from app.db import utcnow
+from app.features.ai import service as ai
+from app.features.ai.models import ProviderPurpose
 from app.features.knowledge import embeddings, rerank, shaping, terms
 from app.features.knowledge.chunking import embedding_text
 from app.features.knowledge.models import (
     KnowledgeChunk,
     KnowledgeDocument,
     KnowledgeRetrievalLog,
+    KnowledgeSettings,
     RetrievalSource,
     Visibility,
 )
@@ -56,12 +59,19 @@ _CANDIDATES_PER_RESULT = 4  # each list fetches top_k * this before fusing
 _MAX_QUERY_CHARS = 500
 
 
-def keyword_vector(title: str, heading_path: str | None, text_: str):
-    """SQL expression for KnowledgeChunk.search_vector: title and heading path weighted 'A'."""
+def keyword_vector(title: str, heading_path: str | None, text_: str, context: str | None = None):
+    """SQL expression for KnowledgeChunk.search_vector: title and heading path weighted 'A', the
+    chunk's text and its contextual-retrieval context (if any) as body text."""
     head = terms.index_terms(f"{title} {heading_path or ''}")
+    body = f"{context}\n{text_}" if context else text_
     return func.setweight(func.to_tsvector("simple", head), literal_column("'A'")).op("||")(
-        func.to_tsvector("simple", terms.index_terms(text_))
+        func.to_tsvector("simple", terms.index_terms(body))
     )
+
+
+async def contextual_retrieval_on(db: AsyncSession, tenant_id: str) -> bool:
+    settings = await db.get(KnowledgeSettings, tenant_id)
+    return bool(settings and settings.contextual_retrieval)
 
 
 class _Trace:
@@ -114,8 +124,12 @@ async def search(
     tenant_id = session_tenant(db)
 
     # Embed before the first query, so no DB connection is held during the API call.
-    vectors = await embeddings.embed_or_none(queries, "query")
+    vectors, embed_tokens, embed_model = await embeddings.embed_or_none(queries, "query")
     trace.stage("embed", queries=len(queries), ok=vectors is not None)
+    if embed_model:
+        await ai.record_provider_usage(
+            tenant_id, purpose=ProviderPurpose.EMBEDDING, model=embed_model, tokens=embed_tokens
+        )
 
     reranker = rerank.get_reranker()
     pool, neighbours = await _candidates(
@@ -125,6 +139,7 @@ async def search(
 
     reranked = False
     if reranker is not None and pool:
+        before = embeddings.tokens_of(reranker)
         try:
             pool = await _rerank(reranker, queries, pool, s.knowledge_rerank_min_score)
             reranked = True
@@ -133,6 +148,13 @@ async def search(
             log.warning("Reranking failed; using fusion order", exc_info=True)
             trace.errors.append(f"rerank skipped: {type(e).__name__}: {e}"[:500])
             trace.stage("rerank", model=reranker.model, error=True)
+        await ai.record_provider_usage(
+            tenant_id,
+            purpose=ProviderPurpose.RERANK,
+            model=reranker.model,
+            tokens=embeddings.tokens_of(reranker) - before,
+            requests=len(queries),
+        )
 
     selected = shaping.select_with_document_cap(pool, top_k, s.knowledge_max_chunks_per_document)
     passages = shaping.apply_budget(
@@ -153,7 +175,7 @@ async def search(
         }
         for p in passages
     ]
-    if tenant_id is not None:
+    if tenant_id is not None and source != RetrievalSource.EVAL:
         await _write_log(tenant_id, source, conversation_id, queries, audience, reranked, trace, results)
     return results
 

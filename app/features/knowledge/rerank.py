@@ -20,6 +20,7 @@ VOYAGE_RERANK_URL = "https://api.voyageai.com/v1/rerank"
 
 class Reranker(Protocol):
     model: str
+    tokens_used: int  # running total reported by the provider, for AI usage
 
     async def rerank(self, query: str, documents: list[str]) -> list[float]:
         """A relevance score per document, in input order (roughly 0 to 1, higher is better)."""
@@ -29,6 +30,7 @@ class Reranker(Protocol):
 class VoyageReranker:
     def __init__(self, api_key: str, model: str):
         self.api_key, self.model = api_key, model
+        self.tokens_used = 0
 
     async def rerank(self, query: str, documents: list[str]) -> list[float]:
         if not documents:
@@ -40,8 +42,10 @@ class VoyageReranker:
                 json={"query": query, "documents": documents, "model": self.model, "truncation": True},
             )
             r.raise_for_status()
+        body = r.json()
+        self.tokens_used += int(body.get("usage", {}).get("total_tokens", 0))
         scores = [0.0] * len(documents)
-        for item in r.json()["data"]:
+        for item in body["data"]:
             scores[item["index"]] = float(item["relevance_score"])
         return scores
 

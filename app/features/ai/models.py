@@ -1,6 +1,6 @@
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.tenancy import TenantOwned
@@ -29,6 +29,14 @@ class TenantAiSettings(Base):
 class RunPurpose:
     REPLY = "reply"  # answering a conversation
     KNOWLEDGE_OCR = "knowledge_ocr"  # reading scanned PDF pages of a knowledge document
+    KNOWLEDGE_CONTEXT = "knowledge_context"  # writing contextual-retrieval context for chunks
+
+
+class ProviderPurpose:
+    """Non-Claude AI usage (Voyage), tracked for visibility but not counted against the token limit."""
+
+    EMBEDDING = "embedding"
+    RERANK = "rerank"
 
 
 class AiRun(TenantOwned, Base):
@@ -53,3 +61,22 @@ class AiRun(TenantOwned, Base):
     tool_calls: Mapped[list] = mapped_column(JSON, default=list)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class AiProviderUsage(TenantOwned, Base):
+    """Daily totals of embedding and reranking tokens (Voyage), one row per day, purpose and model.
+
+    Kept apart from AiRun because these are other providers' tokens at other prices: they show up
+    in GET /ai/usage but don't count against the workspace's Claude token limit.
+    """
+
+    __tablename__ = "ai_provider_usage"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    day: Mapped[date] = mapped_column(Date)
+    purpose: Mapped[str] = mapped_column(String(30))
+    model: Mapped[str] = mapped_column(String(100))
+    tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    requests: Mapped[int] = mapped_column(Integer, default=0)
+
+    __table_args__ = (UniqueConstraint("tenant_id", "day", "purpose", "model", name="uq_ai_provider_usage_day"),)

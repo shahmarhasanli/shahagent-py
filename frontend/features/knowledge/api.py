@@ -36,6 +36,30 @@ def search(queries: list[str], audience: str = "staff", top_k: int = 5) -> list[
     return api.get("/knowledge/search", params={"q": queries, "top_k": top_k, "audience": audience})
 
 
+def get_settings() -> dict:
+    return api.get("/knowledge/settings")
+
+
+def update_settings(**changes) -> dict:
+    return api.patch("/knowledge/settings", json=changes)
+
+
+def list_eval_cases() -> list[dict]:
+    return api.get("/knowledge/evals")
+
+
+def add_eval_case(question: str, expected_document_id: str) -> dict:
+    return api.post("/knowledge/evals", json={"question": question, "expected_document_id": expected_document_id})
+
+
+def delete_eval_case(case_id: str) -> None:
+    api.delete(f"/knowledge/evals/{case_id}")
+
+
+def run_evals(audience: str = "customer") -> dict:
+    return api.post("/knowledge/evals/run", json={"audience": audience})
+
+
 def retrieval_logs(source: str | None = None, limit: int = 30) -> list[dict]:
     params = {"limit": limit, **({"source": source} if source else {})}
     return api.get("/knowledge/retrieval-logs", params=params)

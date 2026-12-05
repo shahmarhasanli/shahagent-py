@@ -155,17 +155,20 @@ _CONCEPTS = [{"rabies", "vaccination", "vaccine", "jab", "shot"}, {"open", "open
 
 
 class FakeEmbedder:
-    """fail=True fails every call; fail_times=N fails only the first N calls."""
+    """fail=True fails every call; fail_times=N fails only the first N calls. Reports one token per word."""
 
     def __init__(self, fail: bool = False, fail_times: int = 0):
+        self.model = get_settings().embedding_model
         self.fail = fail
         self.fail_times = fail_times
         self.calls: list[tuple[list[str], str]] = []
+        self.tokens_used = 0
 
     async def embed(self, texts, input_type):
         self.calls.append((list(texts), input_type))
         if self.fail or len(self.calls) <= self.fail_times:
             raise httpx.ConnectError("embeddings provider unreachable")
+        self.tokens_used += sum(len(t.split()) for t in texts)
         return [self._vector(t) for t in texts]
 
     @staticmethod
@@ -205,11 +208,13 @@ class FakeReranker:
     def __init__(self, fail: bool = False):
         self.fail = fail
         self.calls: list[tuple[str, list[str]]] = []
+        self.tokens_used = 0
 
     async def rerank(self, query, documents):
         self.calls.append((query, list(documents)))
         if self.fail:
             raise httpx.ConnectError("rerank provider unreachable")
+        self.tokens_used += sum(len(query.split()) + len(d.split()) for d in documents)
         wanted = _rerank_terms(query)
         return [len(wanted & _rerank_terms(d)) / max(len(wanted), 1) for d in documents]
 

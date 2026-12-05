@@ -188,6 +188,72 @@ def _retrieval_log() -> None:
         _log_entry(entry)
 
 
+def _settings(admin: bool) -> None:
+    settings = call(api.get_settings)
+    if not settings:
+        return
+    on = st.toggle(
+        t("contextual_retrieval"),
+        value=settings["contextual_retrieval"],
+        disabled=not admin,
+        help=t("contextual_retrieval_help", model=settings["context_model"]),
+        key="kb_contextual",
+    )
+    if on != settings["contextual_retrieval"]:
+        result = call(api.update_settings, contextual_retrieval=on)
+        if result:
+            st.toast(t("reindex_queued", n=result["queued_documents"]))
+            st.rerun()
+
+
+def _eval_results(run: dict) -> None:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(t("eval_cases"), run["cases"])
+    c2.metric(t("hit_at_1"), f"{run['hit_at_1']:.0%}")
+    c3.metric(t("hit_at_k", k=run["top_k"]), f"{run['hit_at_k']:.0%}")
+    c4.metric("MRR", f"{run['mrr']:.2f}")
+    for r in run["results"]:
+        mark = "✅" if r["rank"] == 1 else ("🟡" if r["rank"] else "❌")
+        rank = t("rank_n", n=r["rank"]) if r["rank"] else t("not_found")
+        returned = ", ".join(r["returned"]) or t("no_results")
+        st.markdown(f"{mark} **{r['question']}** → {r['expected_document_title']} · {rank}")
+        st.caption(f"{t('returned')}: {returned}")
+
+
+def _evals(admin: bool) -> None:
+    st.subheader(t("evals"))
+    st.caption(t("evals_help"))
+    cases = call(api.list_eval_cases) or []
+    if admin:
+        docs = [d for d in (call(api.list_documents) or []) if d["status"] == "ready"]
+        with st.form("kb_eval_add", clear_on_submit=True):
+            question = st.text_input(t("eval_question"))
+            doc = st.selectbox(t("expected_document"), docs, format_func=lambda d: d["title"])
+            if st.form_submit_button(t("add_eval_case")) and question.strip() and doc:
+                if call(api.add_eval_case, question.strip(), doc["id"]):
+                    st.rerun()
+    if not cases:
+        st.caption(t("no_eval_cases"))
+        return
+    for case in cases:
+        left, right = st.columns([6, 1])
+        left.markdown(f"**{case['question']}** → {case['expected_document_title']}")
+        if admin and right.button("🗑", key=f"kb_eval_del_{case['id']}", help=t("delete")):
+            call(api.delete_eval_case, case["id"])
+            st.rerun()
+    audience = st.radio(
+        t("search_as"),
+        ("customer", "staff"),
+        format_func=lambda a: t(f"audience_{a}"),
+        horizontal=True,
+        key="kb_eval_as",
+    )
+    if st.button(t("run_evals"), type="primary"):
+        st.session_state["kb_eval_run"] = call(api.run_evals, audience)
+    if st.session_state.get("kb_eval_run"):
+        _eval_results(st.session_state["kb_eval_run"])
+
+
 def render() -> None:
     st.title(t("knowledge"))
     admin = is_admin()
@@ -195,6 +261,8 @@ def render() -> None:
         _add_forms()
     else:
         st.info(t("admin_only_edit"))
+    _settings(admin)
     _documents(admin)
     _search()
+    _evals(admin)
     _retrieval_log()

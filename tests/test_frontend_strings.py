@@ -19,6 +19,7 @@ DYNAMIC = {
     "visibility_": ["internal", "customer_safe", "public"],
     "audience_": ["staff", "customer"],
     "source_": ["ai", "staff_search"],
+    "provider_purpose_": ["embedding", "rerank"],
     "sender_": ["contact", "ai", "employee", "system"],
     "channel_": ["web_widget", "email", "phone", "whatsapp", "telegram", "instagram", "messenger"],
     "role_": ["owner", "admin", "agent"],

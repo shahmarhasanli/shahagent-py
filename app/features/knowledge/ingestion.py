@@ -24,7 +24,7 @@ import logging
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, false, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
@@ -32,7 +32,9 @@ from app.config import get_settings
 from app.core.storage import get_storage, storage_key
 from app.core.tenancy import SKIP_TENANT_FILTER, TenantScopeError, session_tenant, tenant_session
 from app.db import SessionLocal, new_id, utcnow
-from app.features.knowledge import embeddings, ocr, parsing, service
+from app.features.ai import service as ai
+from app.features.ai.models import ProviderPurpose
+from app.features.knowledge import context, embeddings, ocr, parsing, service
 from app.features.knowledge.chunking import chunk_blocks, embedding_text
 from app.features.knowledge.models import (
     DocumentStatus,
@@ -40,10 +42,15 @@ from app.features.knowledge.models import (
     KnowledgeChunk,
     KnowledgeDocument,
     KnowledgeIngestionJob,
+    KnowledgeSettings,
     Visibility,
 )
 
 log = logging.getLogger(__name__)
+
+# Raise this when a change to parsing, chunking or what goes into the index means every document
+# should be indexed again: at startup the worker queues documents built with an older version.
+INDEX_VERSION = 1
 
 _ACTIVE_JOB_STATUSES = (JobStatus.QUEUED, JobStatus.PROCESSING, JobStatus.FAILED)
 _MAX_ERROR_CHARS = 1000
@@ -172,16 +179,16 @@ async def update_document(
         doc.title = title
         chunks = (
             await db.execute(
-                select(KnowledgeChunk.id, KnowledgeChunk.heading_path, KnowledgeChunk.text).where(
-                    KnowledgeChunk.document_id == doc.id
-                )
+                select(
+                    KnowledgeChunk.id, KnowledgeChunk.heading_path, KnowledgeChunk.text, KnowledgeChunk.context
+                ).where(KnowledgeChunk.document_id == doc.id)
             )
         ).all()
-        for chunk_id, heading_path, text in chunks:
+        for chunk_id, heading_path, text, chunk_context in chunks:
             await db.execute(
                 update(KnowledgeChunk)
                 .where(KnowledgeChunk.id == chunk_id)
-                .values(search_vector=service.keyword_vector(title, heading_path, text))
+                .values(search_vector=service.keyword_vector(title, heading_path, text, chunk_context))
             )
     queue = (
         retitled
@@ -196,6 +203,72 @@ async def update_document(
     if queue:
         _notify_worker()
     return doc
+
+
+async def queue_all_documents(db: AsyncSession) -> int:
+    """Queue every indexed document of the session's workspace that has a stored file and no job
+    yet (after a setting that changes the index, like contextual retrieval). Returns how many."""
+    active = select(KnowledgeIngestionJob.document_id).where(KnowledgeIngestionJob.status.in_(_ACTIVE_JOB_STATUSES))
+    ids = (
+        await db.scalars(
+            select(KnowledgeDocument.id).where(
+                KnowledgeDocument.storage_key.is_not(None),
+                KnowledgeDocument.status == DocumentStatus.READY,
+                KnowledgeDocument.id.not_in(active),
+            )
+        )
+    ).all()
+    for document_id in ids:
+        db.add(KnowledgeIngestionJob(document_id=document_id))
+    await db.commit()
+    if ids:
+        _notify_worker()
+    return len(ids)
+
+
+async def queue_outdated_documents() -> int:
+    """Queue every ready document, in every workspace, whose index was built differently from how
+    it would be built now: an older INDEX_VERSION, another embedding model, or contextual
+    retrieval switched on or off (or another context model) since. Run once when the worker
+    starts, so changing EMBEDDING_MODEL or KNOWLEDGE_CONTEXT_MODEL re-indexes on the next deploy.
+    Unchanged chunks keep their vectors, so this only pays for what actually differs."""
+    s = get_settings()
+    contextual = func.coalesce(KnowledgeSettings.contextual_retrieval, false())
+    outdated = [
+        KnowledgeDocument.index_version < INDEX_VERSION,
+        and_(contextual, KnowledgeDocument.context_model.is_distinct_from(context.context_model())),
+        and_(~contextual, KnowledgeDocument.context_model.is_not(None)),
+    ]
+    if embeddings.get_embedder() is not None:
+        outdated.append(KnowledgeDocument.embedding_model.is_distinct_from(s.embedding_model))
+    active = select(KnowledgeIngestionJob.document_id).where(KnowledgeIngestionJob.status.in_(_ACTIVE_JOB_STATUSES))
+    async with SessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(KnowledgeDocument.id, KnowledgeDocument.tenant_id)
+                .outerjoin(KnowledgeSettings, KnowledgeSettings.tenant_id == KnowledgeDocument.tenant_id)
+                .where(
+                    KnowledgeDocument.storage_key.is_not(None),
+                    KnowledgeDocument.status == DocumentStatus.READY,
+                    KnowledgeDocument.id.not_in(active),
+                    or_(*outdated),
+                )
+                # A deploy-time sweep over every workspace: it only reads ids and tenant ids, and
+                # each queued job is then processed in a session bound to its own workspace.
+                .execution_options(**{SKIP_TENANT_FILTER: True})
+            )
+        ).all()
+        if rows:
+            # Core insert with each row's own tenant_id (the ORM would refuse an unbound session).
+            await db.execute(
+                insert(KnowledgeIngestionJob),
+                [{"id": new_id(), "tenant_id": tenant_id, "document_id": doc_id} for doc_id, tenant_id in rows],
+            )
+        await db.commit()
+    if rows:
+        log.info("Queued %d knowledge document(s) built with an older index", len(rows))
+        _notify_worker()
+    return len(rows)
 
 
 async def delete_document(db: AsyncSession, document_id: str) -> bool:
@@ -315,6 +388,9 @@ class _Previous:
     mime: str
     ocr_cache: dict | None
     vectors: dict[tuple[str, str], list[float]]  # (content_hash, embedding_model) → vector
+    contextual: bool  # the workspace has contextual retrieval on
+    contexts: dict[tuple[str, str], str]  # (heading_path, text) → context, written by context_model
+    context_model: str | None
 
 
 async def _index_document(tenant_id: str, document_id: str, *, allow_missing_embeddings: bool) -> None:
@@ -362,7 +438,32 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
     if not chunks:
         raise PermanentIngestionError(" ".join(["No text could be extracted from the file.", *warnings]))
 
-    inputs = [embedding_text(previous.title, c.heading_path, c.text) for c in chunks]
+    contexts: list[str | None] = [None] * len(chunks)
+    contexts_complete = False
+    if previous.contextual:
+        model = context.context_model()
+        reuse = previous.contexts if previous.context_model == model else {}
+        known = [reuse.get((c.heading_path or "", c.text)) for c in chunks]
+        try:
+            result = await context.write_contexts(
+                tenant_id,
+                document_id,
+                previous.title,
+                context.document_text(blocks),
+                chunks,
+                known,
+                final_attempt=allow_missing_embeddings,
+            )
+        except context.ContextTemporarilyUnavailable as e:
+            raise TransientIngestionError(str(e)) from e
+        contexts, contexts_complete = result.contexts, result.complete
+        if result.warning:
+            warnings.append(result.warning)
+
+    inputs = [
+        embedding_text(previous.title, c.heading_path, f"{ctx}\n\n{c.text}" if ctx else c.text)
+        for c, ctx in zip(chunks, contexts, strict=True)
+    ]
     hashes = [hashlib.sha256(text.encode("utf-8")).hexdigest() for text in inputs]
     vectors: list[list[float] | None] = [None] * len(chunks)
     embedder = embeddings.get_embedder()
@@ -371,6 +472,7 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
             vectors[i] = previous.vectors.get((content_hash, s.embedding_model))
         missing = [i for i, v in enumerate(vectors) if v is None]
         if missing:
+            before = embeddings.tokens_of(embedder)
             try:
                 fresh = await embedder.embed([inputs[i] for i in missing], "document")
                 for i, vector in zip(missing, fresh, strict=True):
@@ -380,6 +482,13 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
                     raise TransientIngestionError(f"Embeddings failed: {_short(e)}") from e
                 log.warning("Indexing document %s without embeddings after repeated failures", document_id)
                 warnings.append(f"Indexed for keyword search only; embeddings failed: {_short(e)}")
+            finally:
+                await ai.record_provider_usage(
+                    tenant_id,
+                    purpose=ProviderPurpose.EMBEDDING,
+                    model=s.embedding_model,
+                    tokens=embeddings.tokens_of(embedder) - before,
+                )
 
     # 3. One transaction swaps the old chunks for the new ones.
     async with tenant_session(tenant_id) as db:
@@ -396,14 +505,19 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
                     heading_path=chunk.heading_path,
                     page_start=chunk.page_start,
                     page_end=chunk.page_end,
+                    context=contexts[i],
                     content_hash=hashes[i],
                     embedding_model=s.embedding_model if vectors[i] is not None else None,
                     embedding=vectors[i],
                     # The current title, in case it was edited while this run was working.
-                    search_vector=service.keyword_vector(doc.title, chunk.heading_path, chunk.text),
+                    search_vector=service.keyword_vector(doc.title, chunk.heading_path, chunk.text, contexts[i]),
                 )
             )
         doc.status = DocumentStatus.READY
+        # What this index was built with, so outdated documents can be found and queued again.
+        doc.index_version = INDEX_VERSION
+        doc.embedding_model = s.embedding_model if all(v is not None for v in vectors) else None
+        doc.context_model = context.context_model() if contexts_complete else None
         doc.char_count = sum(len(b.text) for b in blocks)
         doc.indexed_at = utcnow()
         doc.error = _short(" ".join(warnings)) if warnings else None
@@ -428,12 +542,27 @@ async def _start_indexing(tenant_id: str, document_id: str) -> _Previous | None:
                 )
             )
         ).all()
+        contextual = await service.contextual_retrieval_on(db, tenant_id)
+        context_rows = (
+            (
+                await db.execute(
+                    select(KnowledgeChunk.heading_path, KnowledgeChunk.text, KnowledgeChunk.context).where(
+                        KnowledgeChunk.document_id == document_id, KnowledgeChunk.context.is_not(None)
+                    )
+                )
+            ).all()
+            if contextual
+            else []
+        )
         previous = _Previous(
             title=doc.title,
             key=doc.storage_key,
             mime=doc.mime_type,
             ocr_cache=doc.ocr_cache,
             vectors={(h, m): list(v) for h, m, v in rows},
+            contextual=contextual,
+            contexts={(path or "", text): ctx for path, text, ctx in context_rows},
+            context_model=doc.context_model,
         )
         await db.commit()
         return previous

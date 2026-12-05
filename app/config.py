@@ -62,6 +62,14 @@ class Settings(BaseSettings):
     knowledge_ocr_model: str | None = None
     knowledge_ocr_effort: str = "low"
 
+    # Contextual retrieval (a per-workspace switch): a small model writes a sentence of context
+    # per chunk before embedding. Billed to the workspace's AI budget. Documents longer than
+    # knowledge_context_document_chars are cut for this step (keeps prompts under 100K tokens).
+    knowledge_context_model: str = "claude-haiku-5-5"
+    knowledge_context_effort: str = "low"
+    knowledge_context_concurrency: int = 4
+    knowledge_context_document_chars: int = 200_000
+
     # Embeddings for semantic knowledge search (Voyage AI). Without a key, search is keyword-only.
     voyage_api_key: str | None = None
     embedding_model: str = "voyage-4"

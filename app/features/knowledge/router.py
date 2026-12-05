@@ -9,12 +9,18 @@ from fastapi import APIRouter
 
 from app.features.knowledge.use_cases import (
     add_text_document,
+    create_eval_case,
     delete_document,
+    delete_eval_case,
+    get_knowledge_settings,
     list_documents,
+    list_eval_cases,
     list_retrieval_logs,
     reprocess_document,
+    run_evals,
     search,
     update_document,
+    update_knowledge_settings,
     upload_document,
 )
 
@@ -29,5 +35,11 @@ for use_case in (
     delete_document,
     search,
     list_retrieval_logs,
+    get_knowledge_settings,
+    update_knowledge_settings,
+    list_eval_cases,
+    create_eval_case,
+    run_evals,  # before /evals/{id}
+    delete_eval_case,
 ):
     router.include_router(use_case.router, prefix=PREFIX)

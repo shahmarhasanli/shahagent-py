@@ -31,3 +31,19 @@ class KnowledgeDocumentOut(BaseModel):
     indexed_at: datetime | None = None
     # Whether the original file is stored, so the document can be reprocessed.
     can_reprocess: bool = False
+
+
+class KnowledgeSettingsOut(BaseModel):
+    contextual_retrieval: bool
+    context_model: str  # the model that writes chunk contexts (KNOWLEDGE_CONTEXT_MODEL)
+    queued_documents: int = 0  # documents queued for re-indexing by this change
+
+
+class EvalCaseOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    question: str
+    expected_document_id: str
+    expected_document_title: str | None = None
+    created_at: datetime

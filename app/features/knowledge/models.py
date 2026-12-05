@@ -54,6 +54,11 @@ class KnowledgeDocument(TenantOwned, Base):
     indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Text Claude read from scanned pages of the stored file: {"sha256": ..., "pages": {"3": "..."}}.
     ocr_cache: Mapped[dict | None] = mapped_column(JSON, nullable=True, deferred=True)
+    # How the current index was built. When the code's INDEX_VERSION, the embedding model or the
+    # workspace's contextual retrieval setting no longer match, the worker re-indexes the document.
+    index_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    embedding_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    context_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     chunks: Mapped[list["KnowledgeChunk"]] = relationship(
         back_populates="document", cascade="all, delete-orphan", lazy="raise"
@@ -102,6 +107,9 @@ class KnowledgeChunk(TenantOwned, Base):
     text: Mapped[str] = mapped_column(Text)
     # Headings the chunk sits under, outermost first: "Prices › Vaccination".
     heading_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Contextual retrieval: a sentence or two situating the chunk in its document, written by Claude
+    # at ingestion when the workspace turns it on. Embedded and keyword-indexed with the chunk.
+    context: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Pages (PDF) or slides (PPTX) the chunk spans; null for formats without pages.
     page_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
     page_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -133,6 +141,7 @@ class KnowledgeChunk(TenantOwned, Base):
 class RetrievalSource:
     STAFF = "staff_search"  # the knowledge page's test search
     AI = "ai"  # the customer-facing agent's search_knowledge_base tool
+    EVAL = "eval"  # evaluation runs (not logged: they would flood the log)
 
 
 class KnowledgeRetrievalLog(TenantOwned, Base):
@@ -161,3 +170,28 @@ class KnowledgeRetrievalLog(TenantOwned, Base):
     # A stage that failed and was skipped (e.g. reranker unreachable), not a failed search.
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class KnowledgeSettings(Base):
+    """Per-workspace knowledge base options. Keyed by tenant id: read with `db.get(KnowledgeSettings, tenant_id)`."""
+
+    __tablename__ = "knowledge_settings"
+
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True)
+    # Claude writes context for every chunk before it is embedded (billed to the AI budget).
+    contextual_retrieval: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class KnowledgeEvalCase(TenantOwned, Base):
+    """A question with the document that should answer it, for measuring search quality."""
+
+    __tablename__ = "knowledge_eval_cases"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    question: Mapped[str] = mapped_column(Text)
+    expected_document_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_documents.id", ondelete="CASCADE"), index=True
+    )
+    created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

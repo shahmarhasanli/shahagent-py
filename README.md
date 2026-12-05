@@ -165,6 +165,49 @@ once and queues a re-embed.
 The database connection is released before the rerank call: candidates and their neighbours are
 loaded first, then the session commits.
 
+### Contextual retrieval
+
+An option per workspace (`PATCH /api/knowledge/settings` with `contextual_retrieval`, or the toggle
+on the staff knowledge page). Before a chunk is embedded, a small Claude model
+(`KNOWLEDGE_CONTEXT_MODEL`, default `claude-haiku-5-5`, effort `KNOWLEDGE_CONTEXT_EFFORT` low) reads
+the whole document and writes a sentence or two saying what the chunk is about, so "Dogs: 40 AZN per
+dose" can be found by "rabies vaccine price" (`app/features/knowledge/context.py`).
+
+- The context goes into the embedding input and the keyword vector. The chunk text the AI reads
+  is unchanged.
+- The document is sent as a prompt-cached system block. The first chunk goes alone to write the
+  cache; the rest run `KNOWLEDGE_CONTEXT_CONCURRENCY` (4) at a time and read it. Documents longer
+  than `KNOWLEDGE_CONTEXT_DOCUMENT_CHARS` (200 000) are cut for this step.
+- It uses the workspace's monthly AI token budget (purpose `knowledge_context`, cache reads
+  counted at a tenth, as billed). Over budget, chunks are indexed without context and `error`
+  says so.
+- Contexts are stored with the chunks and reused on reindex while the chunk and the model are
+  unchanged. Turning the option on or off queues every document for re-indexing.
+
+### AI usage beyond Claude
+
+`GET /api/ai/usage` also returns `provider_usage`: this month's Voyage embedding and rerank tokens
+and requests, per purpose and model (document indexing, search queries, reranking). They are shown
+on the AI page and don't count against the Claude token budget.
+
+### Automatic re-indexing
+
+Each document records what its index was built with: `index_version`, `embedding_model` and
+`context_model`. When the worker starts, it queues every ready document whose index is out of date:
+an older `INDEX_VERSION` (in `ingestion.py`, raised when parsing or chunking changes), a different
+`EMBEDDING_MODEL`, or a contextual-retrieval setting or `KNOWLEDGE_CONTEXT_MODEL` that changed. So a
+model change is picked up on the next deploy. Unchanged chunks keep their vectors, so re-indexing
+only pays for what differs. After migration 0005 every document is re-indexed once this way.
+
+### Evaluation sets
+
+Staff can save questions with the document that should answer them (`POST /api/knowledge/evals`)
+and run them all (`POST /api/knowledge/evals/run`, as `customer` by default). The run reports hit@1,
+hit@k, MRR and each question's rank and returned documents, so the effect of a change in documents,
+settings or contextual retrieval can be measured. Runs are not written to the retrieval log. The
+staff knowledge page has the same "Search quality checks". `tests/test_knowledge_quality.py` runs a
+small EN/AZ dataset through the same endpoint on every test run.
+
 ## Quick tour
 
 1. `POST /api/auth/register` creates a user and a workspace and returns a token plus workspace ids.
@@ -215,7 +258,8 @@ app/
     ai/                   agent loop, tools, settings, usage + budgets, run log
     knowledge/            ingestion queue + worker, stored files, parsing, structured chunking,
                           AZ/TR keyword terms, scanned pages via Claude, embeddings, hybrid search,
-                          reranking, passage shaping, retrieval log
+                          reranking, passage shaping, retrieval log, contextual
+                          retrieval, evaluation sets
     widget/               widget admin + public visitor API
 frontend/                 Streamlit staff app
   app.py                  shell: sidebar and navigation built from the feature list
