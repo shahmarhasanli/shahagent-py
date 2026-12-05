@@ -1,0 +1,56 @@
+[project]
+name = "shahagent-py"
+version = "0.1.0"
+description = "ShahAgent core AI agent backend, ported to Python / FastAPI"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "sqlalchemy[asyncio]>=2.0.30",
+    "aiosqlite>=0.20",
+    "pydantic-settings>=2.4",
+    "email-validator>=2.2",
+    "pyjwt>=2.9",
+    "python-multipart>=0.0.9",
+    "anthropic>=1.0",
+    "pypdf>=5.0",
+]
+
+[project.optional-dependencies]
+postgres = ["asyncpg>=0.29"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+    "ruff>=0.8",
+]
+frontend = [
+    "httpx>=0.27",
+    "streamlit>=1.40",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, isort, bugbear, pyupgrade, async pitfalls
+select = ["F", "E", "W", "I", "B", "UP", "ASYNC"]
+ignore = [
+    "B008",   # FastAPI Depends()/File()/Query() defaults are idiomatic
+    "E501",   # the formatter owns line length; long strings are allowed
+    "UP042",  # keep (str, Enum): StrEnum changes str() of members
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "core", "features"]

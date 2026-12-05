@@ -1,0 +1,69 @@
+import streamlit as st
+
+from core.i18n import t
+from core.ui import call, fmt_time, is_admin
+from features.ai import api
+
+EFFORTS = [None, "low", "medium", "high", "xhigh", "max"]
+
+
+def _usage() -> None:
+    usage = call(api.get_usage)
+    if not usage:
+        return
+    limit = usage["token_limit"]
+    c1, c2, c3 = st.columns(3)
+    c1.metric(t("tokens_used"), f"{usage['tokens_used']:,}")
+    c2.metric(t("token_limit"), f"{limit:,}" if limit else t("unlimited"))
+    c3.metric(t("runs_this_month"), usage["runs"])
+    if limit:
+        st.progress(min(usage["tokens_used"] / limit, 1.0), text=t("since", date=fmt_time(usage["month_start"])[:10]))
+
+
+def _settings_form(s: dict, admin: bool) -> None:
+    locked = not admin
+    with st.form("ai_settings"):
+        enabled = st.toggle(t("ai_enabled"), value=s["enabled"], disabled=locked)
+        name = st.text_input(t("assistant_name"), value=s["assistant_name"], disabled=locked)
+        prompt = st.text_area(
+            t("business_prompt"), value=s["system_prompt"], height=220, disabled=locked, help=t("business_prompt_help")
+        )
+        c1, c2, c3 = st.columns(3)
+        model = c1.text_input(t("model"), value=s["model"] or "", disabled=locked, help=t("model_help"))
+        effort = c2.selectbox(
+            t("effort"),
+            EFFORTS,
+            index=EFFORTS.index(s["effort"]) if s["effort"] in EFFORTS else 0,
+            format_func=lambda e: t("default") if e is None else e,
+            disabled=locked,
+        )
+        limit = c3.number_input(
+            t("monthly_token_limit"),
+            min_value=0,
+            value=s["monthly_token_limit"] or 0,
+            step=10_000,
+            disabled=locked,
+            help=t("monthly_token_limit_help"),
+        )
+        if st.form_submit_button(t("save"), type="primary", disabled=locked):
+            changes = {"enabled": enabled, "assistant_name": name, "system_prompt": prompt}
+            if model.strip():
+                changes["model"] = model.strip()
+            if effort:
+                changes["effort"] = effort
+            if limit:
+                changes["monthly_token_limit"] = int(limit)
+            if call(api.update_settings, changes, success=t("saved")):
+                st.rerun()
+
+
+def render() -> None:
+    st.title(t("ai_settings"))
+    _usage()
+    settings = call(api.get_settings)
+    if settings is None:
+        return
+    admin = is_admin()
+    if not admin:
+        st.info(t("admin_only_edit"))
+    _settings_form(settings, admin)

@@ -1,0 +1,26 @@
+STRINGS = {
+    "en": {
+        "contacts": "Contacts",
+        "add_contact": "Add contact",
+        "edit_contact": "Edit contact",
+        "contact": "Contact",
+        "language_code": "Language",
+        "notes": "Notes",
+        "contact_search_placeholder": "Name, email or phone",
+        "no_contacts": "No contacts found.",
+        "unverified": "Unverified",
+        "confirm_delete": "Yes, delete",
+    },
+    "az": {
+        "contacts": "Kontaktlar",
+        "add_contact": "Kontakt əlavə et",
+        "edit_contact": "Kontaktı redaktə et",
+        "contact": "Kontakt",
+        "language_code": "Dil",
+        "notes": "Qeydlər",
+        "contact_search_placeholder": "Ad, e-poçt və ya telefon",
+        "no_contacts": "Kontakt tapılmadı.",
+        "unverified": "Təsdiqlənməyib",
+        "confirm_delete": "Bəli, sil",
+    },
+}

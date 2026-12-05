@@ -1,0 +1,36 @@
+"""GET /ai/conversations/{id}/runs: the AI run log (tokens, tool calls, errors) for a conversation."""
+
+from datetime import datetime
+
+from fastapi import APIRouter
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
+
+from app.core.deps import DB, Ctx
+from app.features.ai.models import AiRun
+from app.features.conversations.dependencies import get_conversation_or_404
+
+router = APIRouter()
+
+
+class AiRunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    model: str
+    status: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    tool_calls: list
+    error: str | None
+    created_at: datetime
+
+
+@router.get("/conversations/{conversation_id}/runs", response_model=list[AiRunOut])
+async def list_runs(conversation_id: str, ctx: Ctx, db: DB):
+    await get_conversation_or_404(db, conversation_id)
+    rows = await db.scalars(
+        select(AiRun).where(AiRun.conversation_id == conversation_id).order_by(AiRun.created_at.desc()).limit(50)
+    )
+    return rows.all()

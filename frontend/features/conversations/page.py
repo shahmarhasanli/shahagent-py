@@ -1,0 +1,158 @@
+"""Staff inbox: conversation list, thread, replies, internal notes and AI takeover.
+
+The API's inbox stream is SSE, which Streamlit can't hold open, so the list and the open
+thread refresh with `st.fragment(run_every=...)`. Only the fragment reruns, not the page.
+"""
+
+import streamlit as st
+
+from core.i18n import t
+from core.ui import call, fmt_time
+from features.conversations import api
+
+STATUSES = ["open", "pending_human", "closed"]
+AVATARS = {"contact": "user", "ai": "assistant", "employee": "🧑‍💼", "system": "⚙️"}
+
+
+def _select(conv_id: str) -> None:
+    st.session_state["selected_conversation"] = conv_id
+
+
+@st.fragment(run_every=10)
+def conversation_list() -> None:
+    status = st.selectbox(
+        t("status"),
+        options=[None, *STATUSES],
+        format_func=lambda s: t("all") if s is None else t(f"status_{s}"),
+        key="inbox_status",
+    )
+    convs = call(api.list_conversations, status) or []
+    if not convs:
+        st.caption(t("no_conversations"))
+        return
+    selected = st.session_state.get("selected_conversation")
+    if selected not in {c["id"] for c in convs}:
+        selected = convs[0]["id"]
+        st.session_state["selected_conversation"] = selected
+    for c in convs:
+        label = c["title"] or t("untitled_conversation")
+        flags = ("🔇 " if c["is_ai_muted"] else "") + ("🙋 " if c["status"] == "pending_human" else "")
+        st.button(
+            f"{flags}{label}\n\n{t('channel_' + c['channel'])} · {fmt_time(c['last_activity_at'])}",
+            key=f"conv_{c['id']}",
+            use_container_width=True,
+            type="primary" if c["id"] == selected else "secondary",
+            on_click=_select,
+            args=(c["id"],),
+        )
+
+
+@st.fragment(run_every=4)
+def thread(conv_id: str) -> None:
+    messages = call(api.list_messages, conv_id) or []
+    with st.container(height=480):
+        if not messages:
+            st.caption(t("no_messages"))
+        for m in messages:
+            with st.chat_message(AVATARS.get(m["sender_type"], "user")):
+                note = f" · 🔒 {t('internal_note')}" if m["is_internal"] else ""
+                st.caption(f"{t('sender_' + m['sender_type'])}{note} · {fmt_time(m['created_at'])}")
+                if m["is_internal"]:
+                    st.info(m["body"])
+                else:
+                    st.markdown(m["body"])
+
+
+def _header(conv: dict) -> None:
+    conv_id = conv["id"]
+    head, status_col, mute_col = st.columns([3, 2, 2], vertical_alignment="bottom")
+    head.subheader(conv["title"] or t("untitled_conversation"))
+    new_status = status_col.selectbox(
+        t("status"),
+        STATUSES,
+        index=STATUSES.index(conv["status"]),
+        format_func=lambda s: t(f"status_{s}"),
+        key=f"status_{conv_id}",
+    )
+    muted = mute_col.toggle(t("ai_muted"), value=conv["is_ai_muted"], key=f"mute_{conv_id}", help=t("ai_muted_help"))
+    changes = {}
+    if new_status != conv["status"]:
+        changes["status"] = new_status
+    if muted != conv["is_ai_muted"]:
+        changes["is_ai_muted"] = muted
+    if changes and call(api.update_conversation, conv_id, **changes, success=t("saved")):
+        st.rerun()
+
+
+def _composer(conv_id: str) -> None:
+    reply_tab, simulate_tab = st.tabs([t("reply"), t("simulate_customer")])
+    with reply_tab, st.form(f"reply_{conv_id}", clear_on_submit=True):
+        body = st.text_area(t("message"), height=90)
+        internal = st.checkbox(t("internal_note"), help=t("internal_note_help"))
+        if st.form_submit_button(t("send"), type="primary") and body.strip():
+            call(api.send_staff_message, conv_id, body, internal)
+            st.rerun()
+    with simulate_tab:
+        st.caption(t("simulate_help"))
+        with st.form(f"simulate_{conv_id}", clear_on_submit=True):
+            sim_body = st.text_area(t("customer_message"), height=90)
+            auto = st.checkbox(t("auto_reply"), value=True)
+            if st.form_submit_button(t("send_as_customer")) and sim_body.strip():
+                call(api.ingest_customer_message, conv_id, sim_body, auto)
+                st.rerun()
+
+
+def _ai_runs(conv_id: str) -> None:
+    with st.expander(t("ai_runs")):
+        if st.button(t("reply_with_ai_now")):
+            with st.spinner(t("ai_thinking")):
+                if call(api.ai_reply_now, conv_id) is None:
+                    st.caption(t("ai_no_reply"))
+        runs = call(api.list_ai_runs, conv_id) or []
+        if not runs:
+            st.caption(t("no_ai_runs"))
+            return
+        st.dataframe(
+            [
+                {
+                    t("time"): fmt_time(r["created_at"]),
+                    t("model"): r["model"],
+                    t("status"): r["status"],
+                    t("input_tokens"): r["input_tokens"],
+                    t("output_tokens"): r["output_tokens"],
+                    t("cache_read_tokens"): r["cache_read_tokens"],
+                    t("tool_calls"): ", ".join(
+                        f"{c.get('tool', '?')}{'' if c.get('ok') else ' ✗'}" for c in r["tool_calls"]
+                    ),
+                    t("error"): r["error"] or "",
+                }
+                for r in runs
+            ],
+            hide_index=True,
+            use_container_width=True,
+        )
+
+
+def render() -> None:
+    st.title(t("inbox"))
+    left, right = st.columns([1, 3])
+    with left:
+        with st.popover(t("new_conversation"), use_container_width=True):
+            with st.form("new_conv", clear_on_submit=True):
+                title = st.text_input(t("title"))
+                if st.form_submit_button(t("create")):
+                    conv = call(api.create_conversation, title or None)
+                    if conv:
+                        _select(conv["id"])
+                        st.rerun()
+        conversation_list()
+    with right:
+        conv_id = st.session_state.get("selected_conversation")
+        conv = call(api.get_conversation, conv_id) if conv_id else None
+        if conv is None:
+            st.info(t("pick_conversation"))
+            return
+        _header(conv)
+        thread(conv_id)
+        _composer(conv_id)
+        _ai_runs(conv_id)

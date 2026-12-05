@@ -1,0 +1,28 @@
+STRINGS = {
+    "en": {
+        "widgets": "Web widgets",
+        "new_widget": "New widget",
+        "no_widgets": "No widgets yet.",
+        "brand_name": "Brand name",
+        "welcome_title": "Welcome title",
+        "welcome_message": "Welcome message",
+        "primary_color": "Primary color",
+        "allowed_origins": "Allowed origins",
+        "allowed_origins_help": "One per line, e.g. https://example.com. Leave empty to allow any site.",
+        "require_email": "Ask visitors for their email",
+        "open_demo": "Open test page",
+    },
+    "az": {
+        "widgets": "Veb vidcetlər",
+        "new_widget": "Yeni vidcet",
+        "no_widgets": "Hələ vidcet yoxdur.",
+        "brand_name": "Brend adı",
+        "welcome_title": "Salamlama başlığı",
+        "welcome_message": "Salamlama mesajı",
+        "primary_color": "Əsas rəng",
+        "allowed_origins": "İcazəli saytlar",
+        "allowed_origins_help": "Hər sətirdə bir, məs. https://example.com. Bütün saytlara icazə üçün boş saxlayın.",
+        "require_email": "Ziyarətçidən e-poçt istə",
+        "open_demo": "Test səhifəsini aç",
+    },
+}

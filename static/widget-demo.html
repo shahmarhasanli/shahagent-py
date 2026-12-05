@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Widget demo</title>
+<style>
+  :root { --c: #4F46E5; }
+  body { font-family: system-ui, sans-serif; background: #f4f4f6; margin: 0; padding: 16px; }
+  #chat { max-width: 420px; margin: 0 auto; background: #fff; border-radius: 12px; box-shadow: 0 4px 24px #0002; display: flex; flex-direction: column; height: calc(100vh - 32px); max-height: 640px; }
+  header { background: var(--c); color: #fff; padding: 14px 16px; border-radius: 12px 12px 0 0; }
+  header h1 { font-size: 16px; margin: 0; } header p { margin: 4px 0 0; font-size: 13px; opacity: .9; }
+  #log { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .m { max-width: 80%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
+  .contact { align-self: flex-end; background: var(--c); color: #fff; }
+  .ai, .employee { align-self: flex-start; background: #eef; }
+  .employee { background: #e8f6ec; }
+  #typing { font-size: 12px; color: #777; padding: 0 12px 6px; min-height: 16px; }
+  form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #eee; }
+  input { flex: 1; padding: 10px; border: 1px solid #ccc; border-radius: 8px; font-size: 14px; }
+  button { background: var(--c); color: #fff; border: 0; border-radius: 8px; padding: 0 16px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="chat">
+  <header><h1 id="title">Chat</h1><p id="welcome"></p></header>
+  <div id="log"></div>
+  <div id="typing"></div>
+  <form id="f"><input id="q" placeholder="Type a message…" autocomplete="off" required><button>Send</button></form>
+</div>
+<script>
+const key = new URLSearchParams(location.search).get("key");
+const api = "/api/public/widget";
+let token = null; const seen = new Set();
+const $ = (id) => document.getElementById(id);
+
+function render(m) {
+  if (seen.has(m.id)) return; seen.add(m.id);
+  const d = document.createElement("div");
+  d.className = "m " + m.sender_type; d.textContent = m.body;
+  $("log").appendChild(d); $("log").scrollTop = $("log").scrollHeight;
+}
+
+async function start() {
+  if (!key) { $("welcome").textContent = "Add ?key=wk_... to the URL"; return; }
+  const cfg = await (await fetch(`${api}/${key}/config`)).json();
+  document.documentElement.style.setProperty("--c", cfg.primary_color);
+  $("title").textContent = cfg.brand_name || cfg.welcome_title;
+  $("welcome").textContent = cfg.welcome_message;
+  token = sessionStorage.getItem("wt_" + key);
+  if (!token) {
+    const r = await fetch(`${api}/${key}/sessions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    token = (await r.json()).session_token; sessionStorage.setItem("wt_" + key, token);
+  }
+  const res = await fetch(`${api}/session/messages`, { headers: { Authorization: "Bearer " + token } });
+  if (res.status === 401) { sessionStorage.removeItem("wt_" + key); return start(); }  // expired session
+  (await res.json()).forEach(render);
+  connect(cfg);
+}
+
+// Each stream needs a fresh single-use ticket, so reconnects fetch a new one
+// (EventSource's own auto-reconnect would reuse the spent ticket).
+let retryMs = 1000;
+async function connect(cfg) {
+  const r = await fetch(`${api}/session/stream-ticket`, { method: "POST", headers: { Authorization: "Bearer " + token } });
+  if (!r.ok) { setTimeout(() => connect(cfg), retryMs = Math.min(retryMs * 2, 30000)); return; }
+  const { ticket } = await r.json();
+  const es = new EventSource(`${api}/session/stream?ticket=${encodeURIComponent(ticket)}`);
+  es.onopen = () => { retryMs = 1000; };
+  es.onerror = () => { es.close(); setTimeout(() => connect(cfg), retryMs = Math.min(retryMs * 2, 30000)); };
+  es.addEventListener("message", (e) => render(JSON.parse(e.data)));
+  es.addEventListener("typing", (e) => { $("typing").textContent = JSON.parse(e.data).active ? `${cfg.assistant_name} is typing…` : ""; });
+}
+
+$("f").addEventListener("submit", async (e) => {
+  e.preventDefault(); const body = $("q").value.trim(); if (!body) return; $("q").value = "";
+  const r = await fetch(`${api}/session/messages`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ body }) });
+  if (r.status === 429) { $("typing").textContent = "You're sending messages too fast. Please wait a moment."; $("q").value = body; return; }
+  render(await r.json());
+});
+start();
+</script>
+</body>
+</html>

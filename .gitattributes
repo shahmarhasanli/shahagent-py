@@ -1,0 +1,4 @@
+# Keep LF everywhere (Ruff writes LF); avoids line-ending churn on Windows.
+* text=auto eol=lf
+*.png binary
+*.pdf binary
