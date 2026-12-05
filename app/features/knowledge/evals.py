@@ -207,6 +207,7 @@ async def grade_answers(db: AsyncSession, cases: list[Case]) -> list[Graded]:
             await ai.record_usage(
                 tenant_id,
                 purpose=RunPurpose.KNOWLEDGE_EVAL,
+                provider=llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model).provider,
                 model=llm.ModelRef.parse(s.knowledge_eval_judge_model or s.ai_model).model,
                 input_tokens=totals["input"],
                 output_tokens=totals["output"],

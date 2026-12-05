@@ -110,6 +110,7 @@ async def read_scanned_pages(
             await ai.record_usage(
                 tenant_id,
                 purpose=RunPurpose.KNOWLEDGE_OCR,
+                provider=ref.provider,
                 model=model,
                 input_tokens=used_in,
                 output_tokens=used_out,

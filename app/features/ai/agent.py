@@ -25,7 +25,7 @@ from app.core.tenancy import tenant_session
 from app.features.ai import llm
 from app.features.ai.graph import AgentRun, run_agent
 from app.features.ai.models import AiRun, RunPurpose
-from app.features.ai.service import get_ai_settings, monthly_usage
+from app.features.ai.service import get_ai_settings, monthly_usage, workspace_model
 from app.features.ai.tools import Actor, ToolContext, blocked_by_rules, execute_tool, tools_for
 from app.features.conversations.models import Message, SenderType
 from app.features.conversations.service import add_message, get_conversation, recent_messages
@@ -151,10 +151,12 @@ def history_to_messages(history: list[Message]) -> list[dict]:
 
 
 def _new_run(tenant_id: str, conversation_id: str | None, model: str, status: str, error: str | None = None) -> AiRun:
+    ref = llm.ModelRef.parse(model)
     return AiRun(
         tenant_id=tenant_id,
         conversation_id=conversation_id,
-        model=llm.ModelRef.parse(model).model,
+        provider=ref.provider,
+        model=ref.model,
         status=status,
         error=error,
         input_tokens=0,
@@ -196,7 +198,7 @@ async def _prepare(tenant_id: str, conversation_id: str) -> Prepared | None:
         if not messages:
             return None
 
-        model = ai.model or s.ai_model
+        model = workspace_model(ai)
         usage = await monthly_usage(db, ai)
         if usage.exceeded:
             db.add(_new_run(tenant_id, conversation_id, model, "budget_exceeded", "Monthly AI token limit reached"))
@@ -243,7 +245,7 @@ async def answer_question(tenant_id: str, question: str) -> tuple[str, AiRun]:
         ai = await get_ai_settings(db, tenant_id)
         tenant = await db.get(Tenant, tenant_id)
         prepared = Prepared(
-            model=ai.model or s.ai_model,
+            model=workspace_model(ai),
             effort=ai.effort or s.ai_effort,
             system=build_system_prompt(
                 assistant_name=ai.assistant_name,
@@ -299,7 +301,7 @@ async def draft_reply(
             prompt += f"\n<instruction_from_team_member>\n{instruction}\n</instruction_from_team_member>"
         prompt += "\nWrite the next message to the customer."
         prepared = Prepared(
-            model=ai.model or s.ai_model,
+            model=workspace_model(ai),
             effort=ai.effort or s.ai_effort,
             system=[stable],
             messages=[{"role": "user", "content": prompt}],

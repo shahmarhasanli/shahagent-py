@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     # Provider of model ids given without a "provider:" prefix (app/features/ai/llm.py).
     ai_provider: str = "anthropic"
+    # Other model providers, each available once its key is set (and `uv sync --group providers`).
+    openai_api_key: str | None = None
+    deepseek_api_key: str | None = None
+    google_api_key: str | None = None
     # LangSmith tracing sends prompts and replies to an outside service: off unless turned on here.
     langsmith_tracing_enabled: bool = False
     ai_model: str = "claude-opus-5-5"

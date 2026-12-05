@@ -199,6 +199,7 @@ async def write_contexts(
             await ai.record_usage(
                 tenant_id,
                 purpose=RunPurpose.KNOWLEDGE_CONTEXT,
+                provider=ref.provider,
                 model=ref.model,
                 # Cache reads are billed at a tenth of the input price, so they count a tenth here.
                 input_tokens=_billed_input(totals, 1.25),
@@ -279,6 +280,7 @@ async def collect_batch(tenant_id: str, document_id: str, state: dict) -> dict[s
         await ai.record_usage(
             tenant_id,
             purpose=RunPurpose.KNOWLEDGE_CONTEXT,
+            provider="anthropic",  # batches are Claude's
             model=state["model"],
             input_tokens=_billed_input(totals, 2.0) // 2,
             output_tokens=totals["output"] // 2,

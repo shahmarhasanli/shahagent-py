@@ -5,9 +5,11 @@ that provider's parameters (effort, prompt caching, strict tools, refusal fallba
 the reply back the same way for every provider: a finish reason and token usage. Callers never
 touch a provider SDK, so adding OpenAI, DeepSeek or Gemini means adding a profile.
 
-Only Anthropic is registered today. The Message Batches API has no LangChain equivalent, so
-`knowledge/context.py` keeps using the Anthropic SDK for it (`get_client`), behind
-`Supports.batches`.
+Profiles: `anthropic` (always), and `openai`, `deepseek`, `gemini` when their LangChain package
+(dependency group `providers`) and API key are present. A model id may name its provider
+("openai:gpt-5.2"); a bare id belongs to AI_PROVIDER. Features a provider lacks are left out of
+its requests (`Supports`). The Message Batches API has no LangChain equivalent, so
+`knowledge/context.py` keeps using the Anthropic SDK for it (`get_client`), for Claude models only.
 
 LangSmith tracing is off unless `LANGSMITH_TRACING_ENABLED` is set: it would send conversations to
 an outside service.
@@ -16,10 +18,12 @@ an outside service.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import os
 from dataclasses import dataclass
 
 import anthropic
+import httpx
 from langchain_core.exceptions import ModelError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage
@@ -161,14 +165,29 @@ class ProviderProfile:
         return {}
 
     def pdf_block(self, data: bytes) -> dict:
-        raise NotImplementedError
+        """A PDF as LangChain's standard file block; the provider package converts it."""
+        return {
+            "type": "file",
+            "base64": base64.standard_b64encode(data).decode("ascii"),
+            "mime_type": "application/pdf",
+        }
 
     def finish(self, message: AIMessage) -> str:
-        raise NotImplementedError
+        """From LangChain's provider-neutral `normalized_finish_reason`."""
+        meta = message.response_metadata or {}
+        if meta.get("finish_state") == "suspended":
+            return PAUSED
+        reason = meta.get("normalized_finish_reason")
+        if reason in ("refusal", "content_filter"):
+            return REFUSED
+        if message.tool_calls:
+            return TOOLS
+        return TRUNCATED if reason == "length" else DONE
 
     def refusal(self, message: AIMessage) -> str | None:
         """Why the model declined, when it says."""
-        return None
+        text = (message.additional_kwargs or {}).get("refusal")
+        return text if isinstance(text, str) and text else None
 
     def usage(self, message: AIMessage) -> TokenUsage:
         um = message.usage_metadata or {}
@@ -260,8 +279,150 @@ class AnthropicProfile(ProviderProfile):
         return u
 
 
-PROFILES: dict[str, ProviderProfile] = {p.name: p for p in (AnthropicProfile(),)}
-KNOWN_PROVIDERS = {"anthropic", "openai", "deepseek", "gemini"}
+_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+
+def _installed(module: str) -> bool:
+    return importlib.util.find_spec(module) is not None
+
+
+def _with_effort(chat: BaseChatModel, effort: str | None) -> BaseChatModel:
+    """Our effort as the model's `reasoning_effort`, using LangChain's model profile: the highest
+    level the model offers at or below ours (`max` is ours alone and becomes the top level). A
+    model with no known reasoning setting gets none, so the request stays valid."""
+    profile = getattr(chat, "profile", None) or {}
+    levels = [lvl for lvl in _EFFORT_ORDER if lvl in (profile.get("reasoning_effort_levels") or [])]
+    if not effort or not (levels or profile.get("reasoning_output")):
+        return chat
+    wanted = "xhigh" if effort == "max" else effort
+    if levels:
+        rank = _EFFORT_ORDER.index(wanted) if wanted in _EFFORT_ORDER else _EFFORT_ORDER.index("medium")
+        below = [lvl for lvl in levels if _EFFORT_ORDER.index(lvl) <= rank and lvl != "none"]
+        wanted = below[-1] if below else levels[0]
+    return chat.model_copy(update={"reasoning_effort": wanted})
+
+
+def openai_tool(tool: dict, *, strict: bool) -> dict:
+    function = {"name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"]}
+    if strict:
+        function["strict"] = True
+    return {"type": "function", "function": function}
+
+
+class OpenAIProfile(ProviderProfile):
+    """OpenAI Chat Completions. Prompt caching is automatic; refusals come back as `refusal`."""
+
+    name = "openai"
+    supports = Supports(effort=True, strict_tools=True, pdf_input=True, structured_output=True)
+
+    def available(self) -> bool:
+        return _installed("langchain_openai") and bool(get_settings().openai_api_key)
+
+    def chat_model(self, model, *, max_tokens, effort=None, refusal_fallback=False, thinking=None):
+        from langchain_openai import ChatOpenAI
+
+        chat = ChatOpenAI(
+            model=model,
+            max_tokens=max_tokens,
+            api_key=get_settings().openai_api_key,
+            http_async_client=_http_client(self.name),
+            disable_streaming=True,
+        )
+        return _with_effort(chat, effort)
+
+    def bind_tools(self, chat, tools):
+        return chat.bind_tools([openai_tool(t, strict=True) for t in tools], strict=True) if tools else chat
+
+
+class DeepSeekProfile(ProviderProfile):
+    """DeepSeek's OpenAI-compatible API. No effort setting; strict tools need its beta endpoint,
+    so tools are sent without `strict` and the tools validate their own input. Context caching
+    is automatic. No PDF input, and JSON-schema output isn't offered."""
+
+    name = "deepseek"
+    supports = Supports()
+
+    def available(self) -> bool:
+        return _installed("langchain_deepseek") and bool(get_settings().deepseek_api_key)
+
+    def chat_model(self, model, *, max_tokens, effort=None, refusal_fallback=False, thinking=None):
+        from langchain_deepseek import ChatDeepSeek
+
+        return ChatDeepSeek(
+            model=model,
+            max_tokens=max_tokens,
+            api_key=get_settings().deepseek_api_key,
+            http_async_client=_http_client(self.name),
+            disable_streaming=True,
+        )
+
+    def bind_tools(self, chat, tools):
+        return chat.bind_tools([openai_tool(t, strict=False) for t in tools]) if tools else chat
+
+
+def gemini_schema(schema):
+    """Our nullable fields (`"type": ["string", "null"]`) as `anyOf`, the form LangChain's Gemini
+    converter turns into `nullable`; Gemini rejects `additionalProperties`."""
+    if isinstance(schema, list):
+        return [gemini_schema(s) for s in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: gemini_schema(v) for k, v in schema.items() if k != "additionalProperties"}
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        del out["type"]
+        out["anyOf"] = [{"type": t} for t in kind]
+    return out
+
+
+class GeminiProfile(ProviderProfile):
+    """Google Gemini (Developer API). Effort is the thinking level; caching is implicit; safety
+    blocks count as refusals."""
+
+    name = "gemini"
+    supports = Supports(effort=True, pdf_input=True, structured_output=True)
+
+    def available(self) -> bool:
+        return _installed("langchain_google_genai") and bool(get_settings().google_api_key)
+
+    def chat_model(self, model, *, max_tokens, effort=None, refusal_fallback=False, thinking=None):
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        transport = http_transport(self.name)
+        chat = ChatGoogleGenerativeAI(
+            model=model,
+            max_output_tokens=max_tokens,
+            google_api_key=get_settings().google_api_key,
+            disable_streaming=True,
+            **({"client_args": {"transport": transport}} if transport is not None else {}),
+        )
+        return _with_effort(chat, effort)
+
+    def bind_tools(self, chat, tools):
+        if not tools:
+            return chat
+        specs = [{**t, "input_schema": gemini_schema(t["input_schema"])} for t in tools]
+        return chat.bind_tools([openai_tool(t, strict=False) for t in specs])
+
+
+PROFILES: dict[str, ProviderProfile] = {
+    p.name: p for p in (AnthropicProfile(), OpenAIProfile(), DeepSeekProfile(), GeminiProfile())
+}
+KNOWN_PROVIDERS = set(PROFILES)
+
+
+def available_providers() -> list[str]:
+    return [name for name, p in PROFILES.items() if p.available()]
+
+
+def http_transport(provider: str) -> httpx.AsyncBaseTransport | None:
+    """HTTP transport for a provider's SDK; None lets the SDK make its own (tests pass a mock)."""
+    return None
+
+
+def _http_client(provider: str) -> httpx.AsyncClient | None:
+    transport = http_transport(provider)
+    return httpx.AsyncClient(transport=transport) if transport is not None else None
 
 
 class ProviderUnavailable(Exception):

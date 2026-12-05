@@ -19,6 +19,8 @@ class TenantAiSettings(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     assistant_name: Mapped[str] = mapped_column(String(100), default="AI Assistant")
     system_prompt: Mapped[str] = mapped_column(Text, default="")
+    # Model provider (app/features/ai/llm.py); null = the server's AI_PROVIDER.
+    provider: Mapped[str | None] = mapped_column(String(20), nullable=True)
     model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     effort: Mapped[str | None] = mapped_column(String(10), nullable=True)
     # Input + output tokens per calendar month (UTC). Null = use the server default.
@@ -42,7 +44,7 @@ class ProviderPurpose:
 
 
 class AiRun(TenantOwned, Base):
-    """One Claude call made for a workspace: token usage and tool calls, for the activity panel and budgets.
+    """One AI run made for a workspace: token usage and tool calls, for the activity panel and budgets.
 
     Most runs are conversation replies. Other work billed to the workspace's AI budget (reading
     scanned knowledge pages) has no conversation and says what it was in `purpose`.
@@ -55,6 +57,7 @@ class AiRun(TenantOwned, Base):
         ForeignKey("conversations.id", ondelete="CASCADE"), index=True, nullable=True
     )
     purpose: Mapped[str] = mapped_column(String(30), default=RunPurpose.REPLY, server_default=RunPurpose.REPLY)
+    provider: Mapped[str | None] = mapped_column(String(20), nullable=True)  # null on runs before 0013
     model: Mapped[str] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(String(30))  # completed | refused | error | budget_exceeded
     input_tokens: Mapped[int] = mapped_column(Integer, default=0)
