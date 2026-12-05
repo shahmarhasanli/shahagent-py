@@ -3,7 +3,8 @@
 Port of the .NET AiConversationResponder, simplified. Flow per inbound customer message:
   1. prepare (short DB session): skip if AI is off/muted, the latest customer turn is already
      answered, or the monthly token budget is spent; otherwise snapshot what the prompt needs
-  2. tool loop against the model (app/features/ai/llm.py), holding no DB session (tools open their own)
+  2. tool loop (the LangGraph graph in graph.py, models through llm.py), holding no DB session
+     (tools open their own)
   3. save (short DB session): record the AiRun; post the reply unless staff took over meanwhile
 
 `draft_reply` is the staff side: it writes a reply for a team member to edit and send, acting as
@@ -16,12 +17,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from app.config import get_settings
 from app.core.events import broker
 from app.core.tenancy import tenant_session
 from app.features.ai import llm
+from app.features.ai.graph import AgentRun, run_agent
 from app.features.ai.models import AiRun, RunPurpose
 from app.features.ai.service import get_ai_settings, monthly_usage
 from app.features.ai.tools import Actor, ToolContext, blocked_by_rules, execute_tool, tools_for
@@ -340,49 +342,29 @@ async def _run_model(
         actor=actor,
         allowed=frozenset(t.name for t in offered),
     )
-    tools = [t.definition() for t in offered]
     run = _new_run(tenant_id, conversation_id, p.model, "running")
     ref = llm.ModelRef.parse(p.model)
+    agent_run = AgentRun(
+        tools=ctx,
+        ref=ref,
+        definitions=[t.definition() for t in offered],
+        effort=p.effort,
+        max_tokens=s.ai_max_tokens,
+        max_calls=s.ai_max_tool_iterations,
+        refusal_fallback=s.ai_refusal_fallback,
+    )
     reply_text = ""
-    usage = llm.TokenUsage()
     try:
-        messages: list[BaseMessage] = [llm.profile(ref.provider).system_message(p.system), *to_messages(p.messages)]
-        for _ in range(s.ai_max_tool_iterations):
-            reply = await llm.complete(
-                ref,
-                messages,
-                max_tokens=s.ai_max_tokens,
-                effort=p.effort,
-                tools=tools,
-                cache=True,
-                refusal_fallback=s.ai_refusal_fallback,
-            )
-            usage += reply.usage
-            if reply.finish == llm.REFUSED:
-                run.status, run.error = "refused", reply.refusal or "Model declined to answer"
-                break
-            if reply.finish == llm.PAUSED:
-                messages.append(reply.message)
-                continue
-            if reply.finish == llm.TOOLS and reply.message.tool_calls:
-                messages.append(reply.message)
-                for call in reply.message.tool_calls:
-                    text, is_error = await execute_tool(ctx, call["name"], call["args"])
-                    messages.append(
-                        ToolMessage(text, tool_call_id=call["id"], status="error" if is_error else "success")
-                    )
-                continue
-            reply_text = reply.text  # done / truncated
-            run.status = "completed"
-            break
-        else:
-            run.status, run.error = "error", "Tool iteration limit reached"
+        system = llm.profile(ref.provider).system_message(p.system)
+        out = await run_agent(agent_run, [system, *to_messages(p.messages)])
+        run.status, run.error, reply_text = out["status"], out.get("error"), out.get("reply", "")
     except Exception as e:  # provider errors, missing credentials, tool bugs
         if llm.is_model_error(e):
             log.warning("Model error for conversation %s: %s", conversation_id, e)
         else:
             log.exception("AI run failed for conversation %s", conversation_id)
         run.status, run.error = "error", llm.describe(e)
+    usage = agent_run.usage
     run.input_tokens, run.output_tokens, run.cache_read_tokens = usage.input, usage.output, usage.cache_read
     run.tool_calls = ctx.log
     return run, reply_text, ctx

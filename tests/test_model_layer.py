@@ -1,5 +1,5 @@
-"""The model layer (app/features/ai/llm.py): Claude through LangChain keeps every request option and
-reads every kind of reply the way the agent expects."""
+"""The model layer (app/features/ai/llm.py) and the agent graph (graph.py): Claude through LangChain
+keeps every request option, and every kind of reply takes the right path through the loop."""
 
 from app.features.ai.llm import ModelRef
 from tests.conftest import response, text_block, tool_block
@@ -85,3 +85,19 @@ def test_a_model_id_may_name_its_provider():
     assert ModelRef.parse("anthropic:claude-haiku-5-5") == ModelRef("anthropic", "claude-haiku-5-5")
     assert ModelRef.parse("claude-haiku-5-5") == ModelRef("anthropic", "claude-haiku-5-5")  # AI_PROVIDER
     assert ModelRef.parse("ft:custom:model") == ModelRef("anthropic", "ft:custom:model")  # not a provider
+
+
+async def test_tokens_used_before_a_failure_still_count(client, owner, fake_claude):
+    import anthropic
+    import httpx
+
+    _, conv = await _conversation(client, owner)
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    fake_claude(
+        response([tool_block("m1", "remember_fact", {"fact": "likes Saturdays"})], stop_reason="tool_use"),
+        anthropic.APIConnectionError(request=request),
+    )
+    assert await _reply(client, owner, conv) is None
+    run = (await _runs(client, owner, conv))[0]
+    assert run["status"] == "error" and (run["input_tokens"], run["output_tokens"]) == (100, 20)
+    assert [c["tool"] for c in run["tool_calls"]] == ["remember_fact"]
