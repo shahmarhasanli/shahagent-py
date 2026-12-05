@@ -67,20 +67,41 @@ A database created before migrations existed (by the old `create_all` startup) s
 with a clear error. If its schema is current, run `uv run alembic stamp head` once; otherwise
 recreate it.
 
+### Knowledge ingestion
+
+Uploads and pasted text are stored as files (`STORAGE_DIR`, default `./storage`) and indexed in
+the background, so the endpoints answer **202** with status `uploaded` at once. A worker inside the
+API process (`app/features/knowledge/worker.py`) claims jobs from a Postgres queue with
+`FOR UPDATE SKIP LOCKED`, so several API processes can share the work safely. Document statuses:
+`uploaded → processing → ready`, or `failed` with the reason in `error`.
+
+- An unreadable or empty file fails at once; retrying can't fix it.
+- A temporary failure (embeddings API down) is retried with backoff: 15 s, doubling, up to
+  `KNOWLEDGE_INGESTION_MAX_ATTEMPTS` (3). If embeddings still fail on the last attempt, the document
+  is indexed for keyword search only, and `error` says so.
+- `POST /api/knowledge/documents/{id}/reprocess` indexes the stored file again. A ready document
+  stays searchable on its current version until the new one is written.
+- A job left `processing` by a crashed worker is retried after `KNOWLEDGE_INGESTION_LEASE_SECONDS`.
+- `KNOWLEDGE_WORKER_ENABLED=false` turns the worker off in that process (tests do this and run
+  jobs with the `ingest` fixture).
+
+Documents added before stored files existed (migration 0002) have no file, so they can't be
+reprocessed; upload them again.
+
 ### Knowledge search
 
 Search is hybrid: Postgres full-text search for keywords plus pgvector similarity over
 [Voyage AI](https://docs.voyageai.com/) embeddings (`VOYAGE_API_KEY`, `EMBEDDING_MODEL`, default
-`voyage-4`). The two result lists are merged with reciprocal rank fusion. Without a key, or if the
-embeddings call fails, chunks are saved without vectors and search is keyword-only. Chunks saved
-without vectors stay keyword-only until they are re-uploaded. `EMBEDDING_DIMENSIONS` (default
-1024) is fixed when the table is created, so changing it means a migration and re-embedding.
+`voyage-4`). The two result lists are merged with reciprocal rank fusion. Without a key, search is
+keyword-only. `EMBEDDING_DIMENSIONS` (default 1024) is fixed when the table is created, so changing
+it means a migration and re-embedding.
 
 ## Quick tour
 
 1. `POST /api/auth/register` creates a user and a workspace and returns a token plus workspace ids.
 2. Send `Authorization: Bearer <token>` and `X-Tenant-Id: <workspace id>` on every staff call.
-3. `POST /api/knowledge/documents/text` (or `/upload` for PDF/TXT/MD) adds knowledge.
+3. `POST /api/knowledge/documents/text` (or `/upload` for PDF, TXT, MD, CSV or JSON) adds knowledge.
+   It answers 202 and indexes in the background; `GET /api/knowledge/documents` shows the status.
 4. `PATCH /api/ai/settings` sets the business prompt, assistant name, model, effort and monthly
    token limit. `GET /api/ai/usage` shows this month's token use.
 5. `POST /api/widgets` returns a `widget_key`. Open the demo page with it and chat.
@@ -105,6 +126,7 @@ app/
     deps.py               auth + workspace resolution, role checks
     ratelimit.py          sliding-window limits for public endpoints
     events.py             in-process pub/sub for SSE
+    storage.py            uploaded files (local folder; S3/R2 later behind the same interface)
   features/
     __init__.py           FEATURES list: loads models and routers
     contacts/             (every module has the same shape)
@@ -121,7 +143,7 @@ app/
     auth/                 register, login
     conversations/        conversations, messages, staff inbox
     ai/                   agent loop, tools, settings, usage + budgets, run log
-    knowledge/            chunking, PDF/text extraction, embeddings, hybrid search (FTS + pgvector)
+    knowledge/            ingestion queue + worker, stored files, chunking, embeddings, hybrid search
     widget/               widget admin + public visitor API
 frontend/                 Streamlit staff app
   app.py                  shell: sidebar and navigation built from the feature list

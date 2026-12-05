@@ -25,7 +25,7 @@ async def _second_workspace(client):
 # ---------- 1. workspace isolation ----------
 
 
-async def test_other_workspace_cannot_see_or_touch_data(client, owner):
+async def test_other_workspace_cannot_see_or_touch_data(client, owner, add_knowledge):
     contact = (await client.post("/api/contacts", headers=owner, json={"name": "Secret Customer"})).json()
     conv = (await client.post("/api/conversations", headers=owner, json={"contact_id": contact["id"]})).json()
     msg = (
@@ -33,9 +33,7 @@ async def test_other_workspace_cannot_see_or_touch_data(client, owner):
             f"/api/conversations/{conv['id']}/inbound", headers=owner, json={"body": "private", "auto_reply": False}
         )
     ).json()
-    await client.post(
-        "/api/knowledge/documents/text", headers=owner, json={"title": "Prices", "content": "Rabies 40 AZN"}
-    )
+    await add_knowledge("Prices", "Rabies 40 AZN")
 
     other = await _second_workspace(client)
     assert (await client.get("/api/contacts", headers=other)).json() == []
@@ -75,11 +73,9 @@ async def test_cannot_write_into_another_workspace(client, owner):
             await db.flush()
 
 
-async def test_other_workspace_cannot_find_knowledge_by_meaning(client, owner, fake_embedder):
+async def test_other_workspace_cannot_find_knowledge_by_meaning(client, owner, fake_embedder, add_knowledge):
     fake_embedder()
-    await client.post(
-        "/api/knowledge/documents/text", headers=owner, json={"title": "Prices", "content": "Rabies vaccination 40 AZN"}
-    )
+    await add_knowledge("Prices", "Rabies vaccination 40 AZN")
     other = await _second_workspace(client)
     assert (await client.get("/api/knowledge/search?q=jab", headers=owner)).json()
     assert (await client.get("/api/knowledge/search?q=jab", headers=other)).json() == []

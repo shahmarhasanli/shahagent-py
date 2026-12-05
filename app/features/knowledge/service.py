@@ -1,4 +1,6 @@
-"""Knowledge base ingestion and retrieval.
+"""Knowledge base text processing and retrieval (used by the slices and by the AI tools).
+
+Document lifecycle (upload, background indexing, reprocess, delete) lives in ingestion.py.
 
 Search is hybrid and runs in PostgreSQL:
 - keyword: Postgres full-text search (`simple` config, so EN, AZ and TR all work without stemming)
@@ -13,7 +15,7 @@ and it applies to the vector query too because it is an ordinary ORM select.
 import io
 import re
 
-from sqlalchemy import delete, func, literal_column, or_, select, text
+from sqlalchemy import func, literal_column, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -44,16 +46,36 @@ def tokenize(text: str) -> list[str]:
     return [t for t in _TOKEN_RE.findall(text.lower()) if len(t) > 1 and t not in _STOP_WORDS]
 
 
-def extract_text(filename: str, mime_type: str, data: bytes) -> str:
-    name = filename.lower()
-    if mime_type == "application/pdf" or name.endswith(".pdf"):
-        from pypdf import PdfReader
+_TEXT_EXTENSIONS = (".txt", ".md", ".markdown", ".csv", ".json")
 
-        reader = PdfReader(io.BytesIO(data))
-        return "\n\n".join((page.extract_text() or "") for page in reader.pages)
-    if name.endswith((".txt", ".md", ".markdown", ".csv", ".json")) or mime_type.startswith("text/"):
-        return data.decode("utf-8", errors="replace")
-    raise ValueError(f"Unsupported file type: {filename} ({mime_type}). Use PDF, TXT, MD, CSV or JSON.")
+
+def _is_pdf(filename: str, mime_type: str) -> bool:
+    return mime_type == "application/pdf" or filename.lower().endswith(".pdf")
+
+
+def _is_text(filename: str, mime_type: str) -> bool:
+    return filename.lower().endswith(_TEXT_EXTENSIONS) or mime_type.startswith("text/")
+
+
+def ensure_supported(filename: str, mime_type: str) -> None:
+    """Raise ValueError for a file type extract_text can never read, so uploads fail up front."""
+    if not (_is_pdf(filename, mime_type) or _is_text(filename, mime_type)):
+        raise ValueError(f"Unsupported file type: {filename} ({mime_type}). Use PDF, TXT, MD, CSV or JSON.")
+
+
+def extract_text(filename: str, mime_type: str, data: bytes) -> str:
+    """Plain text of a file. CPU-bound for PDFs, so call it in a thread. ValueError = unreadable."""
+    ensure_supported(filename, mime_type)
+    if _is_pdf(filename, mime_type):
+        from pypdf import PdfReader
+        from pypdf.errors import PyPdfError
+
+        try:
+            reader = PdfReader(io.BytesIO(data))
+            return "\n\n".join((page.extract_text() or "") for page in reader.pages)
+        except PyPdfError as e:
+            raise ValueError(f"The PDF could not be read: {e}") from e
+    return data.decode("utf-8", errors="replace")
 
 
 def chunk_text(text: str, size: int, overlap: int) -> list[tuple[str, str | None]]:
@@ -88,64 +110,9 @@ def chunk_text(text: str, size: int, overlap: int) -> list[tuple[str, str | None
     return chunks
 
 
-def _embedding_input(title: str, heading: str | None, chunk: str) -> str:
+def embedding_input(title: str, heading: str | None, chunk: str) -> str:
     # The title and heading give a short chunk the context it needs to match questions about it.
     return "\n".join(part for part in (title, heading, chunk) if part)
-
-
-async def ingest_document(
-    db: AsyncSession,
-    *,
-    title: str,
-    content: str,
-    tags: list[str],
-    source_filename: str | None = None,
-    mime_type: str = "text/plain",
-    created_by: str | None = None,
-) -> KnowledgeDocument:
-    s = get_settings()
-    pieces = chunk_text(content, s.knowledge_chunk_chars, s.knowledge_chunk_overlap)
-
-    # End the request's read transaction so no connection is held while the embeddings API runs.
-    await db.commit()
-    vectors = await embeddings.embed_or_none(
-        [_embedding_input(title, heading, chunk) for chunk, heading in pieces], "document"
-    )
-
-    doc = KnowledgeDocument(
-        title=title,
-        tags=tags,
-        source_filename=source_filename,
-        mime_type=mime_type,
-        char_count=len(content),
-        created_by=created_by,
-        status="ready" if pieces else "failed",
-    )
-    db.add(doc)
-    await db.flush()
-    for i, (chunk, heading) in enumerate(pieces):
-        db.add(
-            KnowledgeChunk(
-                document_id=doc.id,
-                chunk_index=i,
-                text=chunk,
-                heading=heading,
-                embedding=vectors[i] if vectors else None,
-            )
-        )
-    await db.commit()
-    await db.refresh(doc)
-    return doc
-
-
-async def delete_document(db: AsyncSession, document_id: str) -> bool:
-    doc = await db.get(KnowledgeDocument, document_id)
-    if doc is None:
-        return False
-    await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.document_id == doc.id))
-    await db.delete(doc)
-    await db.commit()
-    return True
 
 
 async def search(db: AsyncSession, query: str, top_k: int | None = None) -> list[dict]:

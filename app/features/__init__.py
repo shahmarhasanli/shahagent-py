@@ -33,3 +33,25 @@ def load_models() -> None:
 def feature_routers() -> list[APIRouter]:
     """Each feature's composed `router`, in FEATURES order."""
     return [importlib.import_module(f"app.features.{name}.router").router for name in FEATURES]
+
+
+def _feature_workers() -> list:
+    """Background workers: a feature may have `worker.py` exposing `worker` with start()/stop()."""
+    workers = []
+    for name in FEATURES:
+        try:
+            workers.append(importlib.import_module(f"app.features.{name}.worker").worker)
+        except ModuleNotFoundError as e:
+            if e.name != f"app.features.{name}.worker":
+                raise
+    return workers
+
+
+def start_workers() -> None:
+    for w in _feature_workers():
+        w.start()
+
+
+async def stop_workers() -> None:
+    for w in reversed(_feature_workers()):
+        await w.stop()

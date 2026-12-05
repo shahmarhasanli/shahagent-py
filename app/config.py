@@ -38,6 +38,18 @@ class Settings(BaseSettings):
     widget_messages_per_ip_per_minute: int = 30
     widget_stream_ticket_seconds: int = 60
 
+    # Uploaded files (knowledge documents). A local folder for now; keep it out of git.
+    storage_dir: str = "./storage"
+
+    # Knowledge ingestion runs in a background worker inside the API process.
+    knowledge_worker_enabled: bool = True
+    knowledge_worker_poll_seconds: float = 2.0
+    knowledge_ingestion_max_attempts: int = 3
+    knowledge_ingestion_backoff_seconds: int = 15  # doubles per attempt
+    knowledge_ingestion_backoff_max_seconds: int = 300
+    # A job still "processing" after this long is assumed abandoned (crashed worker) and retried.
+    knowledge_ingestion_lease_seconds: int = 600
+
     knowledge_chunk_chars: int = 1200
     knowledge_chunk_overlap: int = 150
     knowledge_top_k: int = 5

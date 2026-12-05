@@ -13,6 +13,15 @@ class KnowledgeDocumentOut(BaseModel):
     source_filename: str | None
     mime_type: str
     tags: list
+    # uploaded → processing → ready, or failed. New uploads start as "uploaded" and are indexed
+    # in the background; poll GET /knowledge/documents until they are ready.
     status: str
+    # Why indexing failed, or a warning when it succeeded only partly (e.g. keyword-only).
+    error: str | None = None
+    size_bytes: int = 0
     char_count: int
     created_at: datetime
+    updated_at: datetime | None = None
+    indexed_at: datetime | None = None
+    # Whether the original file is stored, so the document can be reprocessed.
+    can_reprocess: bool = False

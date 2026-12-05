@@ -36,59 +36,26 @@ async def test_contacts_crud_and_isolation(client, owner):
     assert (await client.get(f"/api/contacts/{cid}", headers=owner)).status_code == 404
 
 
-async def test_knowledge_search_ranks_relevant_chunk(client, owner):
-    await client.post(
-        "/api/knowledge/documents/text",
-        headers=owner,
-        json={
-            "title": "Prices",
-            "content": "# Vaccination\n\nRabies vaccination costs 40 AZN.\n\n# Grooming\n\nA full groom is 60 AZN.",
-        },
+async def test_knowledge_search_ranks_relevant_chunk(client, owner, add_knowledge):
+    await add_knowledge(
+        "Prices", "# Vaccination\n\nRabies vaccination costs 40 AZN.\n\n# Grooming\n\nA full groom is 60 AZN."
     )
-    await client.post(
-        "/api/knowledge/documents/text",
-        headers=owner,
-        json={"title": "Hours", "content": "We are open Monday to Saturday, 9:00 to 18:00."},
-    )
+    await add_knowledge("Hours", "We are open Monday to Saturday, 9:00 to 18:00.")
     hits = (await client.get("/api/knowledge/search?q=rabies vaccine price", headers=owner)).json()
     assert hits and "Rabies" in hits[0]["text"]
 
 
-async def test_knowledge_search_finds_meaning_without_shared_words(client, owner, fake_embedder):
+async def test_knowledge_search_finds_meaning_without_shared_words(client, owner, fake_embedder, add_knowledge):
     fake = fake_embedder()
-    await client.post(
-        "/api/knowledge/documents/text",
-        headers=owner,
-        json={"title": "Prices", "content": "Rabies vaccination costs 40 AZN."},
-    )
-    await client.post(
-        "/api/knowledge/documents/text",
-        headers=owner,
-        json={"title": "Grooming", "content": "A full groom is 60 AZN."},
-    )
+    await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
+    await add_knowledge("Grooming", "A full groom is 60 AZN.")
     hits = (await client.get("/api/knowledge/search?q=how much is the jab", headers=owner)).json()
     assert [h["document_title"] for h in hits] == ["Prices"]
     assert ("document", "query") == (fake.calls[0][1], fake.calls[-1][1])
 
 
-async def test_knowledge_search_falls_back_to_keywords_when_embeddings_fail(client, owner, fake_embedder):
-    fake_embedder(fail=True)
-    r = await client.post(
-        "/api/knowledge/documents/text",
-        headers=owner,
-        json={"title": "Prices", "content": "Rabies vaccination costs 40 AZN."},
-    )
-    assert r.status_code == 201 and r.json()["status"] == "ready"
-    hits = (await client.get("/api/knowledge/search?q=rabies", headers=owner)).json()
-    assert hits and "Rabies" in hits[0]["text"]
-
-
-async def test_agent_uses_tools_then_replies(client, owner, fake_claude):
-    await client.post(
-        "/api/knowledge/documents/text",
-        headers=owner,
-        json={"title": "Hours", "content": "We are open Monday to Saturday, 9:00 to 18:00."},
-    )
+async def test_agent_uses_tools_then_replies(client, owner, fake_claude, add_knowledge):
+    await add_knowledge("Hours", "We are open Monday to Saturday, 9:00 to 18:00.")
     contact = (await client.post("/api/contacts", headers=owner, json={"name": "Visitor"})).json()
     conv = (await client.post("/api/conversations", headers=owner, json={"contact_id": contact["id"]})).json()
 

@@ -17,6 +17,10 @@ def upload_document(filename: str, data: bytes, mime: str | None, title: str | N
     return api.post("/knowledge/documents/upload", data=form, files=files)
 
 
+def reprocess_document(document_id: str) -> dict:
+    return api.post(f"/knowledge/documents/{document_id}/reprocess")
+
+
 def delete_document(document_id: str) -> None:
     api.delete(f"/knowledge/documents/{document_id}")
 

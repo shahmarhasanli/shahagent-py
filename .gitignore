@@ -13,3 +13,6 @@ __pycache__/
 
 # Claude Code personal settings
 .claude/settings.local.json
+
+# Uploaded files (STORAGE_DIR)
+storage/

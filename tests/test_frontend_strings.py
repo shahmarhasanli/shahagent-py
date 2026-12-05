@@ -15,6 +15,7 @@ LANGS = ("en", "az")
 # Keys built at runtime from API enums, e.g. t(f"status_{s}").
 DYNAMIC = {
     "status_": ["open", "pending_human", "closed"],
+    "doc_status_": ["uploaded", "processing", "ready", "failed"],
     "sender_": ["contact", "ai", "employee", "system"],
     "channel_": ["web_widget", "email", "phone", "whatsapp", "telegram", "instagram", "messenger"],
     "role_": ["owner", "admin", "agent"],

@@ -210,12 +210,8 @@ async def test_tool_errors_are_structured(client, owner, fake_claude, monkeypatc
     assert e4 and transient["error_category"] == "transient" and transient["is_retryable"] is True
 
 
-async def test_multi_concern_message_gets_one_reply(client, owner, fake_claude):
-    await client.post(
-        "/api/knowledge/documents/text",
-        headers=owner,
-        json={"title": "Hours", "content": "We are open Monday to Saturday, 9:00 to 18:00."},
-    )
+async def test_multi_concern_message_gets_one_reply(client, owner, fake_claude, add_knowledge):
+    await add_knowledge("Hours", "We are open Monday to Saturday, 9:00 to 18:00.")
     _, conv = await _start(
         client, owner, body=f"Two things: refund my 30 AZN for INV-9, and when are you open? I'm {EMAIL}, {PHONE}"
     )

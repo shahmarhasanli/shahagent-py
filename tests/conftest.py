@@ -1,4 +1,5 @@
 import os
+import tempfile
 from types import SimpleNamespace
 
 # Tests need PostgreSQL with pgvector (docker compose up -d db, or TEST_DATABASE_URL). The test
@@ -9,6 +10,8 @@ TEST_DATABASE_URL = os.environ.get(
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["JWT_SECRET"] = "test-secret-test-secret-test-secret"
 os.environ["VOYAGE_API_KEY"] = ""  # no real embeddings calls; tests install a fake embedder
+os.environ["KNOWLEDGE_WORKER_ENABLED"] = "false"  # tests run ingestion jobs with the `ingest` fixture
+os.environ["STORAGE_DIR"] = tempfile.mkdtemp(prefix="shahagent-test-storage-")
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
@@ -81,6 +84,32 @@ async def owner(client):
     return {"Authorization": f"Bearer {data['access_token']}", "X-Tenant-Id": tenant_id}
 
 
+# ---------- knowledge ingestion ----------
+
+
+@pytest.fixture
+def ingest():
+    """Run the queued knowledge ingestion jobs now (the background worker is off in tests)."""
+    from app.features.knowledge.worker import worker
+
+    return worker.drain
+
+
+@pytest.fixture
+def add_knowledge(client, owner, ingest):
+    """Add a text document and index it, for tests that just need searchable knowledge."""
+
+    async def add(title: str, content: str, headers: dict | None = None) -> dict:
+        r = await client.post(
+            "/api/knowledge/documents/text", headers=headers or owner, json={"title": title, "content": content}
+        )
+        assert r.status_code == 202, r.text
+        await ingest()
+        return r.json()
+
+    return add
+
+
 # ---------- fake Claude ----------
 
 
@@ -126,13 +155,16 @@ _CONCEPTS = [{"rabies", "vaccination", "vaccine", "jab", "shot"}, {"open", "open
 
 
 class FakeEmbedder:
-    def __init__(self, fail: bool = False):
+    """fail=True fails every call; fail_times=N fails only the first N calls."""
+
+    def __init__(self, fail: bool = False, fail_times: int = 0):
         self.fail = fail
+        self.fail_times = fail_times
         self.calls: list[tuple[list[str], str]] = []
 
     async def embed(self, texts, input_type):
         self.calls.append((list(texts), input_type))
-        if self.fail:
+        if self.fail or len(self.calls) <= self.fail_times:
             raise httpx.ConnectError("embeddings provider unreachable")
         return [self._vector(t) for t in texts]
 
@@ -149,8 +181,8 @@ class FakeEmbedder:
 
 @pytest.fixture
 def fake_embedder(monkeypatch):
-    def install(fail: bool = False):
-        fake = FakeEmbedder(fail)
+    def install(fail: bool = False, fail_times: int = 0):
+        fake = FakeEmbedder(fail, fail_times)
         monkeypatch.setattr(embeddings, "get_embedder", lambda: fake)
         return fake
 

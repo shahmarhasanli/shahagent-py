@@ -1,10 +1,14 @@
-"""POST /knowledge/documents/text: add pasted text to the knowledge base (admins)."""
+"""POST /knowledge/documents/text: add pasted text to the knowledge base (admins).
+
+The text is stored as a Markdown file and indexed in the background, like an upload: the
+response is 202 with status "uploaded". Poll GET /knowledge/documents until it is "ready".
+"""
 
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
 from app.core.deps import DB, AdminCtx
-from app.features.knowledge import service as knowledge
+from app.features.knowledge import ingestion
 from app.features.knowledge.schemas import KnowledgeDocumentOut
 
 router = APIRouter()
@@ -16,8 +20,15 @@ class KnowledgeTextIn(BaseModel):
     tags: list[str] = []
 
 
-@router.post("/documents/text", response_model=KnowledgeDocumentOut, status_code=status.HTTP_201_CREATED)
+@router.post("/documents/text", response_model=KnowledgeDocumentOut, status_code=status.HTTP_202_ACCEPTED)
 async def create_text_document(body: KnowledgeTextIn, ctx: AdminCtx, db: DB):
-    return await knowledge.ingest_document(
-        db, title=body.title, content=body.content, tags=body.tags, created_by=ctx.user.id
+    return await ingestion.create_document(
+        db,
+        title=body.title,
+        data=body.content.encode("utf-8"),
+        filename="content.md",
+        mime_type="text/markdown",
+        tags=body.tags,
+        source_filename=None,
+        created_by=ctx.user.id,
     )

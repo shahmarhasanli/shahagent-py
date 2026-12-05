@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 
 from app.config import get_settings
 from app.db import init_db
-from app.features import feature_routers, load_models
+from app.features import feature_routers, load_models, start_workers, stop_workers
 
 load_models()
 
@@ -20,7 +20,9 @@ async def lifespan(_: FastAPI):
     if len(get_settings().jwt_secret) < 32:
         logging.warning("JWT_SECRET is short or default; set a random 32+ char value in .env before deploying.")
     await init_db()
+    start_workers()  # e.g. knowledge ingestion; each checks its own *_WORKER_ENABLED setting
     yield
+    await stop_workers()
 
 
 settings = get_settings()
