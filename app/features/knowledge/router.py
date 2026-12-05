@@ -11,6 +11,7 @@ from app.features.knowledge.use_cases import (
     add_text_document,
     delete_document,
     list_documents,
+    list_retrieval_logs,
     reprocess_document,
     search,
     update_document,
@@ -27,5 +28,6 @@ for use_case in (
     reprocess_document,
     delete_document,
     search,
+    list_retrieval_logs,
 ):
     router.include_router(use_case.router, prefix=PREFIX)

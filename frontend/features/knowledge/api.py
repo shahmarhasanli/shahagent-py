@@ -32,5 +32,10 @@ def delete_document(document_id: str) -> None:
     api.delete(f"/knowledge/documents/{document_id}")
 
 
-def search(q: str, audience: str = "staff", top_k: int = 5) -> list[dict]:
-    return api.get("/knowledge/search", params={"q": q, "top_k": top_k, "audience": audience})
+def search(queries: list[str], audience: str = "staff", top_k: int = 5) -> list[dict]:
+    return api.get("/knowledge/search", params={"q": queries, "top_k": top_k, "audience": audience})
+
+
+def retrieval_logs(source: str | None = None, limit: int = 30) -> list[dict]:
+    params = {"limit": limit, **({"source": source} if source else {})}
+    return api.get("/knowledge/retrieval-logs", params=params)

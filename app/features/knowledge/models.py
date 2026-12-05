@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -128,3 +128,36 @@ class KnowledgeChunk(TenantOwned, Base):
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
     )
+
+
+class RetrievalSource:
+    STAFF = "staff_search"  # the knowledge page's test search
+    AI = "ai"  # the customer-facing agent's search_knowledge_base tool
+
+
+class KnowledgeRetrievalLog(TenantOwned, Base):
+    """One knowledge search: the queries, each stage's timing and counts, and what came back.
+
+    Shown on the staff knowledge page so staff can see why the AI did or didn't find an answer.
+    Entries older than KNOWLEDGE_RETRIEVAL_LOG_DAYS are deleted as new ones are written.
+    """
+
+    __tablename__ = "knowledge_retrieval_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    source: Mapped[str] = mapped_column(String(20))
+    conversation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    queries: Mapped[list] = mapped_column(JSON, default=list)
+    audience: Mapped[str] = mapped_column(String(20))
+    reranked: Mapped[bool] = mapped_column(Boolean, default=False)
+    # [{"name": "keyword", "ms": 4, "count": 12}, ...] in the order the stages ran.
+    stages: Mapped[list] = mapped_column(JSON, default=list)
+    # [{"document_id", "document_title", "heading_path", "pages", "score"}, ...] as returned.
+    results: Mapped[list] = mapped_column(JSON, default=list)
+    result_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_ms: Mapped[int] = mapped_column(Integer, default=0)
+    # A stage that failed and was skipped (e.g. reranker unreachable), not a failed search.
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

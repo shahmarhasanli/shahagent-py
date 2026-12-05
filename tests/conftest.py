@@ -23,7 +23,7 @@ from app.config import get_settings  # noqa: E402
 from app.core.ratelimit import limiter  # noqa: E402
 from app.db import Base, engine, run_migrations  # noqa: E402
 from app.features.ai import agent  # noqa: E402
-from app.features.knowledge import embeddings  # noqa: E402
+from app.features.knowledge import embeddings, rerank  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -184,6 +184,41 @@ def fake_embedder(monkeypatch):
     def install(fail: bool = False, fail_times: int = 0):
         fake = FakeEmbedder(fail, fail_times)
         monkeypatch.setattr(embeddings, "get_embedder", lambda: fake)
+        return fake
+
+    return install
+
+
+# ---------- fake reranker ----------
+
+
+def _rerank_terms(text_):
+    words = set(text_.lower().replace("?", " ").replace(".", " ").replace(",", " ").split())
+    return words | {f"concept:{i}" for i, group in enumerate(_CONCEPTS) if words & group}
+
+
+class FakeReranker:
+    """Scores a document by the share of the query's words (and concepts) it contains."""
+
+    model = "fake-rerank"
+
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.calls: list[tuple[str, list[str]]] = []
+
+    async def rerank(self, query, documents):
+        self.calls.append((query, list(documents)))
+        if self.fail:
+            raise httpx.ConnectError("rerank provider unreachable")
+        wanted = _rerank_terms(query)
+        return [len(wanted & _rerank_terms(d)) / max(len(wanted), 1) for d in documents]
+
+
+@pytest.fixture
+def fake_reranker(monkeypatch):
+    def install(fail: bool = False):
+        fake = FakeReranker(fail)
+        monkeypatch.setattr(rerank, "get_reranker", lambda: fake)
         return fake
 
     return install

@@ -67,8 +67,25 @@ class Settings(BaseSettings):
     embedding_model: str = "voyage-4"
     # Fixed when the table is created: changing it needs a migration and re-embedding every chunk.
     embedding_dimensions: int = 1024
-    # Semantic hits below this cosine similarity are dropped, so unrelated questions return nothing.
+    # Without a reranker, semantic hits below this cosine similarity are dropped, so unrelated
+    # questions return nothing. With one, the rerank score threshold below does that job instead.
     knowledge_min_similarity: float = 0.3
+
+    # Reranking (Voyage, same key). Candidates scoring below the threshold count as "not relevant".
+    # Voyage gives no recommended cut-off: tune it on real questions.
+    knowledge_rerank_enabled: bool = True
+    knowledge_rerank_model: str = "rerank-3"
+    knowledge_rerank_min_score: float = 0.25
+    knowledge_rerank_candidates: int = 20
+
+    # Shaping what the AI reads: at most this many hits per document, each merged with its
+    # neighbouring chunks, within a character budget. The AI may send up to max_queries phrasings.
+    knowledge_max_chunks_per_document: int = 2
+    knowledge_neighbor_chunks: int = 1
+    knowledge_context_chars: int = 6000
+    knowledge_max_queries: int = 3
+    # Retrieval log entries (staff knowledge page) older than this are deleted.
+    knowledge_retrieval_log_days: int = 30
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -62,7 +62,7 @@ async def test_agent_uses_tools_then_replies(client, owner, fake_claude, add_kno
     fake = fake_claude(
         response(
             [
-                tool_block("t1", "search_knowledge_base", {"query": "opening hours"}),
+                tool_block("t1", "search_knowledge_base", {"queries": ["opening hours"]}),
                 tool_block(
                     "t2", "update_contact_details", {"name": "Kamran", "email": None, "phone": None, "language": "en"}
                 ),

@@ -180,12 +180,12 @@ async def test_tool_errors_are_structured(client, owner, fake_claude, monkeypatc
         response(
             [
                 tool_block("a", "no_such_tool", {}),
-                tool_block("b", "search_knowledge_base", {"query": "  "}),
-                tool_block("c", "search_knowledge_base", {"query": "hours"}),  # fails once, retried locally
+                tool_block("b", "search_knowledge_base", {"queries": ["  "]}),
+                tool_block("c", "search_knowledge_base", {"queries": ["hours"]}),  # fails once, retried locally
             ],
             stop_reason="tool_use",
         ),
-        response([tool_block("d", "search_knowledge_base", {"query": "hours"})], stop_reason="tool_use"),
+        response([tool_block("d", "search_knowledge_base", {"queries": ["hours"]})], stop_reason="tool_use"),
         response([text_block("Sorry, I can't check that right now.")]),
     )
     failures["left"] = 1
@@ -199,7 +199,7 @@ async def test_tool_errors_are_structured(client, owner, fake_claude, monkeypatc
     # Fails on both attempts -> reported as transient and retryable.
     failures["left"] = 2
     fake2 = fake_claude(
-        response([tool_block("e", "search_knowledge_base", {"query": "hours"})], stop_reason="tool_use"),
+        response([tool_block("e", "search_knowledge_base", {"queries": ["hours"]})], stop_reason="tool_use"),
         response([text_block("Sorry, I can't check that right now.")]),
     )
     await client.post(
@@ -220,7 +220,7 @@ async def test_multi_concern_message_gets_one_reply(client, owner, fake_claude, 
         response(
             [
                 tool_block("v", "verify_customer", {"email": EMAIL, "phone": PHONE}),
-                tool_block("k", "search_knowledge_base", {"query": "opening hours"}),
+                tool_block("k", "search_knowledge_base", {"queries": ["opening hours"]}),
             ],
             stop_reason="tool_use",
         ),

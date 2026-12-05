@@ -35,6 +35,7 @@ from app.features.contacts.models import Contact
 from app.features.conversations.models import Conversation, ConversationStatus, Message, SenderType
 from app.features.conversations.service import add_message
 from app.features.knowledge import service as knowledge
+from app.features.knowledge.models import RetrievalSource
 
 logger = logging.getLogger(__name__)
 
@@ -183,12 +184,19 @@ async def _escalate(
 
 
 async def _search_knowledge_base(ctx: ToolContext, args: dict) -> str:
-    query = (args.get("query") or "").strip()
-    if not query:
-        raise ToolError(ToolError.VALIDATION, "query must not be empty")
+    raw = args.get("queries")
+    if raw is None and args.get("query"):  # tolerate the older single-query shape
+        raw = [args["query"]]
+    if not isinstance(raw, list) or not all(isinstance(q, str) for q in raw):
+        raise ToolError(ToolError.VALIDATION, "queries must be a list of strings")
+    queries = knowledge.clean_queries(raw)
+    if not queries:
+        raise ToolError(ToolError.VALIDATION, "queries must contain at least one non-empty question")
     async with tenant_session(ctx.tenant_id) as db:
         # Customers only ever get answers from customer-safe and public documents.
-        hits = await knowledge.search(db, query, audience="customer")
+        hits = await knowledge.search(
+            db, queries, audience="customer", source=RetrievalSource.AI, conversation_id=ctx.conversation_id
+        )
     if not hits:
         return "No matching knowledge base entries. Do not guess; say you are not sure or offer a human."
     return json.dumps([_kb_hit(h) for h in hits], ensure_ascii=False)
@@ -426,9 +434,22 @@ TOOLS: dict[str, Tool] = {
             "search_knowledge_base",
             "Search the business's knowledge base (policies, prices, services, FAQs, opening hours, etc.). "
             "Use it before answering any question about the business; never invent business facts. "
-            "Input: keywords or a short question, e.g. 'refund policy' or 'rabies vaccine price'. "
-            "Returns matching excerpts with their source, or a note that nothing matched.",
-            _schema({"query": {"type": "string", "description": "Search keywords or a short question"}}),
+            "Pass 1 to 3 phrasings of ONE question in `queries`: the customer's question as a standalone "
+            "search (resolve 'it' or 'that' from the conversation), and, when it helps, a rewording with the "
+            "terms a business document would use, or the same question in another language the business "
+            "may write in (e.g. English and Azerbaijani). Ask about separate topics in separate calls. "
+            "Returns excerpts with their source document, section and pages, or a note that nothing relevant "
+            "was found.",
+            _schema(
+                {
+                    "queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "1 to 3 phrasings of the same question, e.g. "
+                        '["rabies vaccine price", "how much does the rabies shot cost"]',
+                    }
+                }
+            ),
             _search_knowledge_base,
         ),
         Tool(

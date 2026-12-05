@@ -142,6 +142,29 @@ When a document is reindexed, chunks whose text, section and title didn't change
 vectors, so reprocessing only pays for what changed. A new title is applied to keyword search at
 once and queues a re-embed.
 
+### From candidates to what the AI reads
+
+1. **Several phrasings.** The agent's `search_knowledge_base` tool takes 1 to 3 phrasings of one
+   question (the customer's words, the terms a document would use, another language). Each one is
+   searched, and all result lists are fused. The search endpoint does the same with a repeated `q`.
+2. **Reranking.** With `VOYAGE_API_KEY` set, a Voyage reranker (`KNOWLEDGE_RERANK_MODEL`, default
+   `rerank-3`) scores the top candidates (`KNOWLEDGE_RERANK_CANDIDATES`, 20) against each phrasing
+   and keeps the best score. Candidates below `KNOWLEDGE_RERANK_MIN_SCORE` (0.25) are dropped, so an
+   unanswerable question returns nothing instead of loosely related text. Voyage publishes no
+   recommended cut-off, so tune it on real questions. If the reranker is off or fails, results keep
+   the fusion order and the semantic similarity cut-off (`KNOWLEDGE_MIN_SIMILARITY`) applies.
+3. **Shaping.** At most `KNOWLEDGE_MAX_CHUNKS_PER_DOCUMENT` (2) hits per document while other
+   documents have hits; each hit is merged with `KNOWLEDGE_NEIGHBOR_CHUNKS` (1) chunk on either side,
+   nearby hits become one passage, and the overlap between chunks is removed. Passages are cut to
+   `KNOWLEDGE_CONTEXT_CHARS` (6000) in total. Each passage carries its document, section and pages.
+4. **Retrieval log.** Every search (the AI's and staff tests) is logged with its phrasings, each
+   stage's time and counts, and the results: `GET /api/knowledge/retrieval-logs` (filter by
+   `source` or `conversation_id`), and "Recent searches" on the staff knowledge page. Entries are
+   kept for `KNOWLEDGE_RETRIEVAL_LOG_DAYS` (30).
+
+The database connection is released before the rerank call: candidates and their neighbours are
+loaded first, then the session commits.
+
 ## Quick tour
 
 1. `POST /api/auth/register` creates a user and a workspace and returns a token plus workspace ids.
@@ -191,7 +214,8 @@ app/
     conversations/        conversations, messages, staff inbox
     ai/                   agent loop, tools, settings, usage + budgets, run log
     knowledge/            ingestion queue + worker, stored files, parsing, structured chunking,
-                          AZ/TR keyword terms, scanned pages via Claude, embeddings, hybrid search
+                          AZ/TR keyword terms, scanned pages via Claude, embeddings, hybrid search,
+                          reranking, passage shaping, retrieval log
     widget/               widget admin + public visitor API
 frontend/                 Streamlit staff app
   app.py                  shell: sidebar and navigation built from the feature list

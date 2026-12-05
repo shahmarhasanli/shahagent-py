@@ -78,15 +78,19 @@ def _scanned_pdf() -> bytes:
 # ---------- structure ----------
 
 
-async def test_search_hit_carries_its_section_and_stays_inside_it(client, owner, add_knowledge):
-    await add_knowledge(
+async def _chunk_containing(tenant_id, doc_id, word) -> KnowledgeChunk:
+    return next(c for c in await _chunks(tenant_id, doc_id) if word in c.text)
+
+
+async def test_chunks_stay_inside_their_section_and_hits_name_it(client, owner, add_knowledge):
+    doc = await add_knowledge(
         "Price list",
         "# Prices\n\n## Vaccination\n\nRabies vaccination costs 40 AZN.\n\n## Grooming\n\nA full groom is 60 AZN.",
     )
-    hit = (await _search(client, owner, "rabies"))[0]
-    assert hit["heading_path"] == "Prices › Vaccination"
-    assert hit["text"].startswith("Prices\n\nVaccination")  # the chunk names its own section
-    assert "groom" not in hit["text"]
+    chunk = await _chunk_containing(owner["X-Tenant-Id"], doc["id"], "Rabies")
+    assert chunk.heading_path == "Prices › Vaccination"
+    assert chunk.text.startswith("Prices\n\nVaccination") and "groom" not in chunk.text
+    assert (await _search(client, owner, "rabies"))[0]["heading_path"] == "Prices › Vaccination"
 
 
 async def test_long_text_is_split_at_sentence_boundaries_with_overlap(client, owner, add_knowledge):
@@ -105,8 +109,9 @@ async def test_pdf_hits_report_their_page(client, owner, ingest):
     doc = await _upload(client, owner, "guide.pdf", pdf, "application/pdf")
     await ingest()
     assert (await _doc(client, owner, doc["id"]))["status"] == "ready"
-    hit = (await _search(client, owner, "rabies"))[0]
-    assert (hit["page_start"], hit["page_end"]) == (2, 2)
+    chunk = await _chunk_containing(owner["X-Tenant-Id"], doc["id"], "Rabies")
+    assert (chunk.page_start, chunk.page_end) == (2, 2)
+    assert (await _search(client, owner, "rabies"))[0]["page_end"] == 2  # may also include page 1 as context
 
 
 async def test_csv_rows_keep_their_column_names(client, owner, ingest):
@@ -164,10 +169,11 @@ async def test_presentation_hits_report_their_slide(client, owner, ingest):
     buf = io.BytesIO()
     deck.save(buf)
 
-    await _upload(client, owner, "deck.pptx", buf.getvalue())
+    doc = await _upload(client, owner, "deck.pptx", buf.getvalue())
     await ingest()
-    hit = (await _search(client, owner, "night line"))[0]
-    assert hit["heading_path"] == "Emergencies" and hit["page_start"] == 2
+    chunk = await _chunk_containing(owner["X-Tenant-Id"], doc["id"], "night line")
+    assert chunk.heading_path == "Emergencies" and (chunk.page_start, chunk.page_end) == (2, 2)
+    assert (await _search(client, owner, "night line"))[0]["heading_path"] == "Emergencies"
 
 
 async def test_web_page_text_is_indexed_without_scripts(client, owner, ingest):
@@ -219,7 +225,7 @@ async def test_customer_ai_never_reads_internal_documents(client, owner, fake_cl
     await ingest()
     conv = (await client.post("/api/conversations", headers=owner, json={})).json()
     fake = fake_claude(
-        response([tool_block("t1", "search_knowledge_base", {"query": "supplier discount code"})], "tool_use"),
+        response([tool_block("t1", "search_knowledge_base", {"queries": ["supplier discount code"]})], "tool_use"),
         response([text_block("I'm not sure, let me get a colleague.")]),
     )
     await client.post(

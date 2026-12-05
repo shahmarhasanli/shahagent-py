@@ -114,9 +114,19 @@ def _documents(admin: bool) -> None:
         _document_list(admin, docs)
 
 
+def _pages(start: int | None, end: int | None) -> str | None:
+    if not start:
+        return None
+    end = end or start
+    return f"{t('page')} {start}" if end == start else f"{t('page')} {start}–{end}"
+
+
 def _search() -> None:
     st.subheader(t("test_search"))
     q = st.text_input(t("search"), placeholder=t("kb_search_placeholder"))
+    with st.expander(t("other_phrasings")):
+        st.caption(t("other_phrasings_help"))
+        extra = [st.text_input(t("phrasing_n", n=n), key=f"kb_phrasing_{n}") for n in (2, 3)]
     audience = st.radio(
         t("search_as"),
         ("staff", "customer"),
@@ -126,20 +136,56 @@ def _search() -> None:
     )
     if not q:
         return
-    hits = call(api.search, q, audience) or []
+    hits = call(api.search, [q, *[e for e in extra if e.strip()]], audience) or []
     if not hits:
         st.caption(t("no_results"))
     for h in hits:
         with st.container(border=True):
-            source = [h["document_title"]]
-            if h.get("heading_path"):
-                source.append(h["heading_path"])
-            if h.get("page_start"):
-                end = h.get("page_end") or h["page_start"]
-                pages = str(h["page_start"]) if end == h["page_start"] else f"{h['page_start']}–{end}"
-                source.append(f"{t('page')} {pages}")
+            source = [h["document_title"], h.get("heading_path"), _pages(h.get("page_start"), h.get("page_end"))]
+            source = [part for part in source if part]
             st.caption(f"{' · '.join(source)} · {t('score')} {h['score']:.2f}")
             st.write(h["text"])
+
+
+def _log_entry(entry: dict) -> None:
+    results = entry["results"]
+    top = results[0]["document_title"] if results else t("no_results")
+    flags = [t(f"source_{entry['source']}"), t(f"audience_{entry['audience']}")]
+    if entry["reranked"]:
+        flags.append(t("reranked"))
+    label = f"{fmt_time(entry['created_at'])} · {' / '.join(entry['queries'])} → {len(results)} · {top}"
+    with st.expander(label):
+        st.caption(f"{' · '.join(flags)} · {entry['total_ms']} ms")
+        if entry.get("error"):
+            st.caption(f"⚠️ {entry['error']}")
+        timings = " → ".join(
+            f"{s['name']} {s['ms']} ms" + "".join(f" · {k} {v}" for k, v in s.items() if k not in ("name", "ms"))
+            for s in entry["stages"]
+        )
+        st.caption(f"{t('stages')}: {timings}")
+        for r in results:
+            where = [r.get("heading_path"), _pages(r.get("page_start"), r.get("page_end"))]
+            detail = " · ".join(part for part in where if part)
+            st.markdown(
+                f"- **{r['document_title']}**{f' · {detail}' if detail else ''} · {t('score')} {r['score']:.2f}"
+            )
+
+
+def _retrieval_log() -> None:
+    st.subheader(t("recent_searches"))
+    st.caption(t("recent_searches_help"))
+    source = st.radio(
+        t("show"),
+        (None, "ai", "staff_search"),
+        format_func=lambda s: t("all") if s is None else t(f"source_{s}"),
+        horizontal=True,
+        key="kb_log_source",
+    )
+    entries = call(api.retrieval_logs, source) or []
+    if not entries:
+        st.caption(t("no_searches"))
+    for entry in entries:
+        _log_entry(entry)
 
 
 def render() -> None:
@@ -151,3 +197,4 @@ def render() -> None:
         st.info(t("admin_only_edit"))
     _documents(admin)
     _search()
+    _retrieval_log()
