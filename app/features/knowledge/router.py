@@ -19,7 +19,9 @@ from app.features.knowledge.use_cases import (
     reprocess_document,
     run_evals,
     search,
+    tune_evals,
     update_document,
+    update_eval_case,
     update_knowledge_settings,
     upload_document,
 )
@@ -39,7 +41,9 @@ for use_case in (
     update_knowledge_settings,
     list_eval_cases,
     create_eval_case,
-    run_evals,  # before /evals/{id}
+    run_evals,  # static /evals/... paths before /evals/{id}
+    tune_evals,
+    update_eval_case,
     delete_eval_case,
 ):
     router.include_router(use_case.router, prefix=PREFIX)

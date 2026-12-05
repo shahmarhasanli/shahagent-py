@@ -48,16 +48,24 @@ def list_eval_cases() -> list[dict]:
     return api.get("/knowledge/evals")
 
 
-def add_eval_case(question: str, expected_document_id: str) -> dict:
-    return api.post("/knowledge/evals", json={"question": question, "expected_document_id": expected_document_id})
+def add_eval_case(**body) -> dict:
+    return api.post("/knowledge/evals", json=body)
+
+
+def update_eval_case(case_id: str, **changes) -> dict:
+    return api.patch(f"/knowledge/evals/{case_id}", json=changes)
+
+
+def tune_evals(audience: str = "customer") -> dict:
+    return api.post("/knowledge/evals/tune", json={"audience": audience})
 
 
 def delete_eval_case(case_id: str) -> None:
     api.delete(f"/knowledge/evals/{case_id}")
 
 
-def run_evals(audience: str = "customer") -> dict:
-    return api.post("/knowledge/evals/run", json={"audience": audience})
+def run_evals(audience: str = "customer", mode: str = "retrieval") -> dict:
+    return api.post("/knowledge/evals/run", json={"audience": audience, "mode": mode})
 
 
 def retrieval_logs(source: str | None = None, limit: int = 30) -> list[dict]:

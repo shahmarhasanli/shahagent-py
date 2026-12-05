@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -59,6 +59,9 @@ class KnowledgeDocument(TenantOwned, Base):
     index_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     embedding_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     context_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # A Message Batch writing chunk contexts: {"id", "model", "keys": {custom_id: chunk key}}.
+    # Set while the batch runs; the follow-up job reads its results and clears it.
+    context_batch: Mapped[dict | None] = mapped_column(JSON, nullable=True, deferred=True)
 
     chunks: Mapped[list["KnowledgeChunk"]] = relationship(
         back_populates="document", cascade="all, delete-orphan", lazy="raise"
@@ -180,6 +183,9 @@ class KnowledgeSettings(Base):
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True)
     # Claude writes context for every chunk before it is embedded (billed to the AI budget).
     contextual_retrieval: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Reranker relevance cut-off for this workspace (from a tuning run); None uses
+    # KNOWLEDGE_RERANK_MIN_SCORE.
+    rerank_min_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
@@ -190,8 +196,11 @@ class KnowledgeEvalCase(TenantOwned, Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     question: Mapped[str] = mapped_column(Text)
-    expected_document_id: Mapped[str] = mapped_column(
-        ForeignKey("knowledge_documents.id", ondelete="CASCADE"), index=True
+    # None: the knowledge base should have no answer (the search should come back empty).
+    expected_document_id: Mapped[str | None] = mapped_column(
+        ForeignKey("knowledge_documents.id", ondelete="CASCADE"), index=True, nullable=True
     )
+    # Facts a correct answer contains ("Rabies vaccine costs 40 AZN"), for answer-level checks.
+    expected_facts: Mapped[list[str]] = mapped_column(JSON, default=list)
     created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -147,7 +147,40 @@ def _search() -> None:
             st.write(h["text"])
 
 
-def _log_entry(entry: dict) -> None:
+NO_DOCUMENT = {"id": None, "title": None}  # a question the knowledge base shouldn't answer
+
+
+def _ready_documents() -> list[dict]:
+    return [d for d in (call(api.list_documents) or []) if d["status"] == "ready"]
+
+
+def _document_select(label: str, docs: list[dict], key: str, current: str | None = None) -> dict:
+    options = [NO_DOCUMENT, *docs]
+    index = next((i for i, d in enumerate(options) if d["id"] == current), 0) if current else 1 if docs else 0
+    return st.selectbox(
+        label,
+        options,
+        index=index,
+        format_func=lambda d: d["title"] or t("no_document"),
+        key=key,
+        help=t("no_document_help"),
+    )
+
+
+def _facts(raw: str) -> list[str]:
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def _save_as_check(entry: dict, docs: list[dict]) -> None:
+    with st.popover(t("save_as_check")):
+        doc = _document_select(t("expected_document"), docs, key=f"kb_log_doc_{entry['id']}")
+        facts = st.text_area(t("expected_facts"), key=f"kb_log_facts_{entry['id']}", help=t("expected_facts_help"))
+        if st.button(t("add_eval_case"), key=f"kb_log_save_{entry['id']}"):
+            body = {"retrieval_log_id": entry["id"], "expected_document_id": doc["id"], "expected_facts": _facts(facts)}
+            call(api.add_eval_case, success=t("eval_case_saved"), **body)
+
+
+def _log_entry(entry: dict, docs: list[dict] | None) -> None:
     results = entry["results"]
     top = results[0]["document_title"] if results else t("no_results")
     flags = [t(f"source_{entry['source']}"), t(f"audience_{entry['audience']}")]
@@ -169,9 +202,11 @@ def _log_entry(entry: dict) -> None:
             st.markdown(
                 f"- **{r['document_title']}**{f' · {detail}' if detail else ''} · {t('score')} {r['score']:.2f}"
             )
+        if docs is not None:
+            _save_as_check(entry, docs)
 
 
-def _retrieval_log() -> None:
+def _retrieval_log(admin: bool) -> None:
     st.subheader(t("recent_searches"))
     st.caption(t("recent_searches_help"))
     source = st.radio(
@@ -184,14 +219,15 @@ def _retrieval_log() -> None:
     entries = call(api.retrieval_logs, source) or []
     if not entries:
         st.caption(t("no_searches"))
+    docs = _ready_documents() if admin and entries else None
     for entry in entries:
-        _log_entry(entry)
+        _log_entry(entry, docs)
 
 
-def _settings(admin: bool) -> None:
+def _settings(admin: bool) -> dict | None:
     settings = call(api.get_settings)
     if not settings:
-        return
+        return None
     on = st.toggle(
         t("contextual_retrieval"),
         value=settings["contextual_retrieval"],
@@ -204,54 +240,153 @@ def _settings(admin: bool) -> None:
         if result:
             st.toast(t("reindex_queued", n=result["queued_documents"]))
             st.rerun()
+    return settings
+
+
+def _pct(value: float | None) -> str:
+    return "—" if value is None else f"{value:.0%}"
 
 
 def _eval_results(run: dict) -> None:
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric(t("eval_cases"), run["cases"])
-    c2.metric(t("hit_at_1"), f"{run['hit_at_1']:.0%}")
-    c3.metric(t("hit_at_k", k=run["top_k"]), f"{run['hit_at_k']:.0%}")
-    c4.metric("MRR", f"{run['mrr']:.2f}")
+    cols = st.columns(5)
+    cols[0].metric(t("hit_at_1"), _pct(run["hit_at_1"]))
+    cols[1].metric(t("hit_at_k", k=run["top_k"]), _pct(run["hit_at_k"]))
+    cols[2].metric("MRR", f"{run['mrr']:.2f}")
+    cols[3].metric(t("no_answer_rate"), _pct(run["no_answer_rate"]), help=t("no_answer_rate_help"))
+    if run["mode"] == "answer":
+        cols[4].metric(
+            t("answer_pass_rate"), _pct(run["answer_pass_rate"]), help=t("fact_recall", value=_pct(run["fact_recall"]))
+        )
     for r in run["results"]:
-        mark = "✅" if r["rank"] == 1 else ("🟡" if r["rank"] else "❌")
-        rank = t("rank_n", n=r["rank"]) if r["rank"] else t("not_found")
-        returned = ", ".join(r["returned"]) or t("no_results")
-        st.markdown(f"{mark} **{r['question']}** → {r['expected_document_title']} · {rank}")
-        st.caption(f"{t('returned')}: {returned}")
+        if r["expected_document_id"]:
+            ok = r["rank"] == 1
+            outcome = t("rank_n", n=r["rank"]) if r["rank"] else t("not_found")
+            target = r["expected_document_title"]
+        else:
+            ok = not r["returned"]
+            outcome = t("correctly_empty") if ok else t("should_be_empty")
+            target = t("no_document")
+        if r.get("passed") is not None:
+            ok = ok and r["passed"]
+        mark = "✅" if ok else ("🟡" if r["rank"] or r.get("passed") else "❌")
+        with st.expander(f"{mark} {r['question']} → {target} · {outcome}"):
+            st.caption(f"{t('returned')}: {', '.join(r['returned']) or t('no_results')}")
+            if r.get("answer") is not None:
+                st.markdown(f"**{t('answer')}:** {r['answer']}")
+                for f in r.get("facts") or []:
+                    st.markdown(f"{'✅' if f['present'] else '❌'} {f['fact']}")
+                if r.get("note"):
+                    st.caption(r["note"])
 
 
-def _evals(admin: bool) -> None:
+def _tuning(settings: dict, admin: bool) -> None:
+    current = settings["rerank_min_score"]
+    default = settings["default_rerank_min_score"]
+    st.caption(t("rerank_cutoff_now", value=current if current is not None else default))
+    if not settings["reranker_enabled"]:
+        st.caption(t("tuning_needs_reranker"))
+        return
+    if st.button(t("tune")):
+        st.session_state["kb_tune"] = call(api.tune_evals)
+    tuned = st.session_state.get("kb_tune")
+    if not tuned:
+        return
+    for warning in tuned["warnings"]:
+        st.warning(t(f"tune_warning_{warning}"))
+    st.dataframe(
+        [
+            {
+                t("cutoff"): row["min_score"],
+                t("hit_at_k", k=""): _pct(row["hit_at_k"]),
+                t("hit_at_1"): _pct(row["hit_at_1"]),
+                t("no_answer_rate"): _pct(row["no_answer_rate"]),
+                t("tune_score"): row["score"],
+            }
+            for row in tuned["rows"]
+        ],
+        hide_index=True,
+    )
+    st.markdown(t("recommended_cutoff", value=tuned["recommended"]))
+    if admin:
+        c1, c2 = st.columns(2)
+        if c1.button(t("apply_cutoff"), type="primary"):
+            if call(api.update_settings, rerank_min_score=tuned["recommended"], success=t("saved")):
+                st.session_state.pop("kb_tune", None)
+                st.rerun()
+        if current is not None and c2.button(t("reset_cutoff")):
+            if call(api.update_settings, rerank_min_score=None, success=t("saved")):
+                st.rerun()
+
+
+def _eval_case_row(case: dict, admin: bool, docs: list[dict]) -> None:
+    target = case["expected_document_title"] or t("no_document")
+    left, mid, right = st.columns([6, 1, 1])
+    facts = case.get("expected_facts") or []
+    left.markdown(f"**{case['question']}** → {target}" + (f"  \n{t('facts_n', n=len(facts))}" if facts else ""))
+    if not admin:
+        return
+    with mid.popover("✏️"):
+        doc = _document_select(
+            t("expected_document"), docs, key=f"kb_eval_doc_{case['id']}", current=case["expected_document_id"]
+        )
+        raw = st.text_area(
+            t("expected_facts"), "\n".join(facts), key=f"kb_eval_facts_{case['id']}", help=t("expected_facts_help")
+        )
+        if st.button(t("save"), key=f"kb_eval_save_{case['id']}"):
+            if call(api.update_eval_case, case["id"], expected_document_id=doc["id"], expected_facts=_facts(raw)):
+                st.rerun()
+    if right.button("🗑", key=f"kb_eval_del_{case['id']}", help=t("delete")):
+        call(api.delete_eval_case, case["id"])
+        st.rerun()
+
+
+def _evals(admin: bool, settings: dict | None) -> None:
     st.subheader(t("evals"))
     st.caption(t("evals_help"))
     cases = call(api.list_eval_cases) or []
+    docs = _ready_documents() if admin else []
     if admin:
-        docs = [d for d in (call(api.list_documents) or []) if d["status"] == "ready"]
         with st.form("kb_eval_add", clear_on_submit=True):
             question = st.text_input(t("eval_question"))
-            doc = st.selectbox(t("expected_document"), docs, format_func=lambda d: d["title"])
-            if st.form_submit_button(t("add_eval_case")) and question.strip() and doc:
-                if call(api.add_eval_case, question.strip(), doc["id"]):
+            doc = _document_select(t("expected_document"), docs, key="kb_eval_add_doc")
+            facts = st.text_area(t("expected_facts"), help=t("expected_facts_help"))
+            if st.form_submit_button(t("add_eval_case")) and question.strip():
+                body = {
+                    "question": question.strip(),
+                    "expected_document_id": doc["id"],
+                    "expected_facts": _facts(facts),
+                }
+                if call(api.add_eval_case, **body):
                     st.rerun()
     if not cases:
         st.caption(t("no_eval_cases"))
         return
     for case in cases:
-        left, right = st.columns([6, 1])
-        left.markdown(f"**{case['question']}** → {case['expected_document_title']}")
-        if admin and right.button("🗑", key=f"kb_eval_del_{case['id']}", help=t("delete")):
-            call(api.delete_eval_case, case["id"])
-            st.rerun()
-    audience = st.radio(
+        _eval_case_row(case, admin, docs)
+
+    c1, c2 = st.columns(2)
+    audience = c1.radio(
         t("search_as"),
         ("customer", "staff"),
         format_func=lambda a: t(f"audience_{a}"),
         horizontal=True,
         key="kb_eval_as",
     )
+    mode = c2.radio(
+        t("eval_mode"),
+        ("retrieval", "answer"),
+        format_func=lambda m: t(f"eval_mode_{m}"),
+        horizontal=True,
+        key="kb_eval_mode",
+        help=t("eval_mode_help"),
+    )
     if st.button(t("run_evals"), type="primary"):
-        st.session_state["kb_eval_run"] = call(api.run_evals, audience)
+        st.session_state["kb_eval_run"] = call(api.run_evals, audience, mode)
     if st.session_state.get("kb_eval_run"):
         _eval_results(st.session_state["kb_eval_run"])
+    if settings:
+        st.markdown(f"**{t('rerank_cutoff')}**")
+        _tuning(settings, admin)
 
 
 def render() -> None:
@@ -261,8 +396,8 @@ def render() -> None:
         _add_forms()
     else:
         st.info(t("admin_only_edit"))
-    _settings(admin)
+    settings = _settings(admin)
     _documents(admin)
     _search()
-    _evals(admin)
-    _retrieval_log()
+    _evals(admin, settings)
+    _retrieval_log(admin)

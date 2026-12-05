@@ -18,11 +18,12 @@ import anthropic
 from app.config import get_settings
 from app.core.events import broker
 from app.core.tenancy import tenant_session
-from app.features.ai.models import AiRun
+from app.features.ai.models import AiRun, RunPurpose
 from app.features.ai.service import get_ai_settings, monthly_usage
 from app.features.ai.tools import TOOLS, ToolContext, execute_tool
 from app.features.conversations.models import Message, SenderType
 from app.features.conversations.service import add_message, get_conversation, recent_messages
+from app.features.knowledge.models import RetrievalSource
 from app.features.workspaces.models import Tenant
 
 log = logging.getLogger(__name__)
@@ -135,7 +136,7 @@ def _text_of(content) -> str:
     return "\n".join(b.text for b in content if getattr(b, "type", None) == "text").strip()
 
 
-def _new_run(tenant_id: str, conversation_id: str, model: str, status: str, error: str | None = None) -> AiRun:
+def _new_run(tenant_id: str, conversation_id: str | None, model: str, status: str, error: str | None = None) -> AiRun:
     return AiRun(
         tenant_id=tenant_id,
         conversation_id=conversation_id,
@@ -219,9 +220,48 @@ async def _prepare(tenant_id: str, conversation_id: str) -> Prepared | None:
         )
 
 
-async def _run_claude(tenant_id: str, conversation_id: str, p: Prepared) -> tuple[AiRun, str, ToolContext]:
+async def answer_question(tenant_id: str, question: str) -> tuple[str, AiRun]:
+    """How the customer AI would answer `question` as the first message of a new conversation,
+    with only the knowledge base tool (nothing is saved, handed off or sent). For evaluations;
+    the caller records the run's tokens."""
     s = get_settings()
-    ctx = ToolContext(tenant_id=tenant_id, conversation_id=conversation_id, contact_id=p.contact_id)
+    async with tenant_session(tenant_id) as db:
+        ai = await get_ai_settings(db, tenant_id)
+        tenant = await db.get(Tenant, tenant_id)
+        prepared = Prepared(
+            model=ai.model or s.ai_model,
+            effort=ai.effort or s.ai_effort,
+            system=build_system_prompt(
+                assistant_name=ai.assistant_name,
+                business_name=tenant.name if tenant else "the business",
+                business_prompt=ai.system_prompt,
+                contact_details=None,
+                memory=None,
+                instruction_override=None,
+            ),
+            messages=[{"role": "user", "content": question}],
+            contact_id=None,
+        )
+    run, text, _ = await _run_claude(
+        tenant_id, None, prepared, tool_names=("search_knowledge_base",), search_source=RetrievalSource.EVAL
+    )
+    run.purpose = RunPurpose.KNOWLEDGE_EVAL
+    return text, run
+
+
+async def _run_claude(
+    tenant_id: str,
+    conversation_id: str | None,
+    p: Prepared,
+    *,
+    tool_names: tuple[str, ...] | None = None,
+    search_source: str = RetrievalSource.AI,
+) -> tuple[AiRun, str, ToolContext]:
+    s = get_settings()
+    ctx = ToolContext(
+        tenant_id=tenant_id, conversation_id=conversation_id, contact_id=p.contact_id, search_source=search_source
+    )
+    tools = [t.definition() for name, t in TOOLS.items() if tool_names is None or name in tool_names]
     run = _new_run(tenant_id, conversation_id, p.model, "running")
     messages = p.messages
     extra: dict = {"betas": [FALLBACK_BETA], "fallbacks": "default"} if s.ai_refusal_fallback else {}
@@ -233,7 +273,7 @@ async def _run_claude(tenant_id: str, conversation_id: str, p: Prepared) -> tupl
                 max_tokens=s.ai_max_tokens,
                 system=p.system,
                 messages=messages,
-                tools=[t.definition() for t in TOOLS.values()],
+                tools=tools,
                 output_config={"effort": p.effort},
                 cache_control={"type": "ephemeral"},
                 **extra,

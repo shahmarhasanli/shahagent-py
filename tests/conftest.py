@@ -126,11 +126,49 @@ def response(content, stop_reason="end_turn"):
     return SimpleNamespace(content=content, stop_reason=stop_reason, usage=usage, stop_details=None)
 
 
+class FakeBatches:
+    """Message Batches: created batches stay in progress until the test calls `finish`."""
+
+    def __init__(self):
+        self.created: dict[str, list[dict]] = {}
+        self.ended: dict[str, object] = {}
+
+    async def create(self, requests):
+        batch_id = f"batch_{len(self.created) + 1}"
+        self.created[batch_id] = list(requests)
+        return SimpleNamespace(id=batch_id, processing_status="in_progress")
+
+    async def retrieve(self, batch_id):
+        return SimpleNamespace(id=batch_id, processing_status="ended" if batch_id in self.ended else "in_progress")
+
+    def finish(self, batch_id, reply=lambda request: "context"):
+        """End the batch; `reply(request)` gives each request's text (None: the request errored)."""
+        self.ended[batch_id] = reply
+
+    async def results(self, batch_id):
+        reply = self.ended[batch_id]
+
+        async def entries():
+            for request in self.created[batch_id]:
+                text = reply(request)
+                if text is None:
+                    yield SimpleNamespace(custom_id=request["custom_id"], result=SimpleNamespace(type="errored"))
+                else:
+                    message = response([text_block(text)])
+                    yield SimpleNamespace(
+                        custom_id=request["custom_id"], result=SimpleNamespace(type="succeeded", message=message)
+                    )
+
+        return entries()
+
+
 class FakeClaude:
     def __init__(self, scripted):
         self.scripted = list(scripted)
         self.calls = []
         self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+        self.batches = FakeBatches()
+        self.messages = SimpleNamespace(batches=self.batches)
 
     async def _create(self, **kwargs):
         # Snapshot messages: the agent mutates the list after the call.

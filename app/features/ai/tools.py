@@ -58,6 +58,7 @@ class ToolContext:
     conversation_id: str
     contact_id: str | None
     handed_off: bool = False
+    search_source: str = RetrievalSource.AI  # evaluation runs search as RetrievalSource.EVAL (not logged)
     log: list[dict] = field(default_factory=list)
 
 
@@ -195,7 +196,7 @@ async def _search_knowledge_base(ctx: ToolContext, args: dict) -> str:
     async with tenant_session(ctx.tenant_id) as db:
         # Customers only ever get answers from customer-safe and public documents.
         hits = await knowledge.search(
-            db, queries, audience="customer", source=RetrievalSource.AI, conversation_id=ctx.conversation_id
+            db, queries, audience="customer", source=ctx.search_source, conversation_id=ctx.conversation_id
         )
     if not hits:
         return "No matching knowledge base entries. Do not guess; say you are not sure or offer a human."

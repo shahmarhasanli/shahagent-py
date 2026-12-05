@@ -30,6 +30,7 @@ class RunPurpose:
     REPLY = "reply"  # answering a conversation
     KNOWLEDGE_OCR = "knowledge_ocr"  # reading scanned PDF pages of a knowledge document
     KNOWLEDGE_CONTEXT = "knowledge_context"  # writing contextual-retrieval context for chunks
+    KNOWLEDGE_EVAL = "knowledge_eval"  # answering and grading evaluation questions
 
 
 class ProviderPurpose:

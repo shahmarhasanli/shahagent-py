@@ -24,6 +24,7 @@ import logging
 from dataclasses import dataclass
 from datetime import timedelta
 
+import anthropic
 from sqlalchemy import and_, delete, false, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
@@ -62,6 +63,15 @@ class PermanentIngestionError(Exception):
 
 class TransientIngestionError(Exception):
     """Worth retrying (an external service failed)."""
+
+
+class DeferredIngestion(Exception):
+    """Not ready yet (a context batch is still running): run the job again after `delay` seconds,
+    without counting an attempt."""
+
+    def __init__(self, delay: int):
+        super().__init__(f"waiting {delay}s")
+        self.delay = delay
 
 
 class AlreadyQueuedError(Exception):
@@ -338,6 +348,8 @@ async def process_job(job: ClaimedJob) -> None:
     final_attempt = job.attempts >= s.knowledge_ingestion_max_attempts
     try:
         await _index_document(job.tenant_id, job.document_id, allow_missing_embeddings=final_attempt)
+    except DeferredIngestion as e:
+        await _defer(job, e.delay)
     except PermanentIngestionError as e:
         await _finish(job, JobStatus.DEAD_LETTER, e, give_up=True)
     except Exception as e:  # transient or unexpected: retry until attempts run out
@@ -346,6 +358,18 @@ async def process_job(job: ClaimedJob) -> None:
         await _finish(job, JobStatus.DEAD_LETTER if final_attempt else JobStatus.FAILED, e, give_up=final_attempt)
     else:
         await _finish(job, JobStatus.COMPLETED, None, give_up=False)
+
+
+async def _defer(job: ClaimedJob, delay: int) -> None:
+    async with tenant_session(job.tenant_id) as db:
+        row = await db.get(KnowledgeIngestionJob, job.id)
+        if row is None:
+            return
+        row.status = JobStatus.QUEUED
+        row.locked_at = None
+        row.attempts = max(0, job.attempts - 1)
+        row.next_attempt_at = utcnow() + timedelta(seconds=delay)
+        await db.commit()
 
 
 async def _finish(job: ClaimedJob, status: str, error: BaseException | None, *, give_up: bool) -> None:
@@ -389,6 +413,7 @@ class _Previous:
     ocr_cache: dict | None
     vectors: dict[tuple[str, str], list[float]]  # (content_hash, embedding_model) → vector
     contextual: bool  # the workspace has contextual retrieval on
+    context_batch: dict | None  # a running context batch (context.submit_batch)
     contexts: dict[tuple[str, str], str]  # (heading_path, text) → context, written by context_model
     context_model: str | None
 
@@ -398,6 +423,17 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
     previous = await _start_indexing(tenant_id, document_id)
     if previous is None:
         return  # deleted after it was queued
+    s = get_settings()
+
+    # A context batch from an earlier run: wait for it, then use its results.
+    batch_contexts: dict[str, str] | None = None
+    if previous.context_batch and previous.contextual:
+        try:
+            if not await context.batch_ended(previous.context_batch):
+                raise DeferredIngestion(s.knowledge_context_batch_poll_seconds)
+            batch_contexts = await context.collect_batch(tenant_id, document_id, previous.context_batch)
+        except anthropic.APIError as e:
+            raise TransientIngestionError(f"Could not read the context batch: {e}") from e
 
     # 2. No DB connection from here until the results are saved (OCR's usage record aside).
     try:
@@ -433,17 +469,41 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
         if result.warning:
             warnings.append(result.warning)
 
-    s = get_settings()
     chunks = chunk_blocks(blocks, s.knowledge_chunk_chars, s.knowledge_chunk_overlap)
     if not chunks:
         raise PermanentIngestionError(" ".join(["No text could be extracted from the file.", *warnings]))
 
     contexts: list[str | None] = [None] * len(chunks)
     contexts_complete = False
+    new_batch: dict | None = None
     if previous.contextual:
         model = context.context_model()
         reuse = previous.contexts if previous.context_model == model else {}
         known = [reuse.get((c.heading_path or "", c.text)) for c in chunks]
+        if batch_contexts:
+            known = [
+                k or batch_contexts.get(context.chunk_key(c.heading_path, c.text))
+                for k, c in zip(known, chunks, strict=True)
+            ]
+        missing = [i for i, k in enumerate(known) if k is None]
+        # A batch for a big job, unless one just ended (its gaps are filled live below).
+        if (
+            batch_contexts is None
+            and s.knowledge_context_batch_min_chunks > 0
+            and len(missing) >= s.knowledge_context_batch_min_chunks
+            and not await ai.budget_exceeded(tenant_id)
+        ):
+            try:
+                new_batch = await context.submit_batch(previous.title, context.document_text(blocks), chunks, missing)
+            except anthropic.APIError:
+                log.warning("Could not start a context batch for %s; writing contexts live", document_id, exc_info=True)
+    if new_batch is not None:
+        contexts = known
+        warnings.append(
+            f"Context for {len(missing)} chunk(s) is being written in a batch; "
+            "the document is searchable now and is indexed again when the batch ends."
+        )
+    elif previous.contextual:
         try:
             result = await context.write_contexts(
                 tenant_id,
@@ -518,6 +578,14 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
         doc.index_version = INDEX_VERSION
         doc.embedding_model = s.embedding_model if all(v is not None for v in vectors) else None
         doc.context_model = context.context_model() if contexts_complete else None
+        doc.context_batch = new_batch
+        if new_batch is not None:  # the follow-up run that collects the batch's results
+            db.add(
+                KnowledgeIngestionJob(
+                    document_id=document_id,
+                    next_attempt_at=utcnow() + timedelta(seconds=s.knowledge_context_batch_poll_seconds),
+                )
+            )
         doc.char_count = sum(len(b.text) for b in blocks)
         doc.indexed_at = utcnow()
         doc.error = _short(" ".join(warnings)) if warnings else None
@@ -526,7 +594,11 @@ async def _index_document(tenant_id: str, document_id: str, *, allow_missing_emb
 
 async def _start_indexing(tenant_id: str, document_id: str) -> _Previous | None:
     async with tenant_session(tenant_id) as db:
-        doc = await db.get(KnowledgeDocument, document_id, options=[undefer(KnowledgeDocument.ocr_cache)])
+        doc = await db.get(
+            KnowledgeDocument,
+            document_id,
+            options=[undefer(KnowledgeDocument.ocr_cache), undefer(KnowledgeDocument.context_batch)],
+        )
         if doc is None:
             return None
         if not doc.storage_key:
@@ -561,6 +633,7 @@ async def _start_indexing(tenant_id: str, document_id: str) -> _Previous | None:
             ocr_cache=doc.ocr_cache,
             vectors={(h, m): list(v) for h, m, v in rows},
             contextual=contextual,
+            context_batch=doc.context_batch,
             contexts={(path or "", text): ctx for path, text, ctx in context_rows},
             context_model=doc.context_model,
         )

@@ -1,12 +1,15 @@
 """Contextual retrieval, provider usage in AI usage, automatic re-indexing and evaluation sets."""
 
-from sqlalchemy import select
+import json
+
+from sqlalchemy import select, update
 
 from app.config import get_settings
 from app.core.tenancy import tenant_session
+from app.db import utcnow
 from app.features.knowledge import ingestion
-from app.features.knowledge.models import KnowledgeChunk, KnowledgeDocument
-from tests.conftest import response, text_block
+from app.features.knowledge.models import KnowledgeChunk, KnowledgeDocument, KnowledgeIngestionJob
+from tests.conftest import response, text_block, tool_block
 from tests.test_hardening import _second_workspace
 
 CONTEXT = "Rabies vaccination prices for dogs at the clinic."
@@ -252,3 +255,226 @@ async def test_dataset_questions_find_their_documents(client, owner, add_knowled
     misses = [(r["question"], r["returned"]) for r in run["results"] if r["rank"] != 1]
     assert run["hit_at_k"] == 1.0, misses
     assert run["hit_at_1"] >= 0.8, misses
+
+
+# ---------- context batches ----------
+
+
+async def _make_jobs_due(tenant_id: str) -> None:
+    async with tenant_session(tenant_id) as db:
+        await db.execute(update(KnowledgeIngestionJob).values(next_attempt_at=utcnow()))
+        await db.commit()
+
+
+async def _document(tenant_id: str, document_id: str) -> KnowledgeDocument:
+    async with tenant_session(tenant_id) as db:
+        return await db.get(KnowledgeDocument, document_id)
+
+
+async def test_big_documents_get_contexts_from_a_batch_and_stay_searchable_meanwhile(
+    client, owner, fake_claude, add_knowledge, ingest, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "knowledge_context_batch_min_chunks", 1)
+    tenant_id = owner["X-Tenant-Id"]
+    await _set_contextual(client, owner, True)
+    fake = fake_claude()
+    doc = await add_knowledge("Price list", "Dogs: 40 AZN per dose.")
+
+    # Indexed at once without context, and the batch is running.
+    assert (await _document(tenant_id, doc["id"])).status == "ready"
+    assert await _search_titles(client, owner, "dogs") == ["Price list"]
+    assert await _search_titles(client, owner, "rabies") == []
+    ((batch_id, requests),) = fake.batches.created.items()
+    assert requests[0]["params"]["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+
+    await _make_jobs_due(tenant_id)
+    await ingest()  # still running: the job waits again without using up an attempt
+    async with tenant_session(tenant_id) as db:
+        job = await db.scalar(select(KnowledgeIngestionJob).where(KnowledgeIngestionJob.status == "queued"))
+        assert job is not None and job.attempts == 0
+
+    fake.batches.finish(batch_id, lambda request: CONTEXT)
+    await _make_jobs_due(tenant_id)
+    await ingest()
+    assert await _search_titles(client, owner, "rabies") == ["Price list"]
+    stored = await _document(tenant_id, doc["id"])
+    assert stored.error is None and stored.context_model == get_settings().knowledge_context_model
+    assert fake.calls == []  # no live calls
+    usage = (await client.get("/api/ai/usage", headers=owner)).json()
+    assert usage["tokens_used"] == 60  # batch price: half of 100 in + 20 out
+
+
+async def test_chunks_a_batch_failed_on_are_written_live(
+    client, owner, fake_claude, add_knowledge, ingest, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "knowledge_context_batch_min_chunks", 1)
+    await _set_contextual(client, owner, True)
+    fake = fake_claude(response([text_block(CONTEXT)]))
+    await add_knowledge("Price list", "Dogs: 40 AZN per dose.")
+    (batch_id,) = fake.batches.created
+    fake.batches.finish(batch_id, lambda request: None)  # every request errored
+    await _make_jobs_due(owner["X-Tenant-Id"])
+    await ingest()
+    assert len(fake.calls) == 1
+    assert [c.context for c in await _chunks(owner["X-Tenant-Id"])] == [CONTEXT]
+
+
+# ---------- unanswerable questions, facts, questions from real searches ----------
+
+
+async def test_unanswerable_questions_count_when_search_returns_nothing(client, owner, add_knowledge):
+    prices = await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
+    await _add_case(client, owner, "rabies", prices["id"])
+    r = await client.post("/api/knowledge/evals", headers=owner, json={"question": "parking for cars"})
+    assert r.status_code == 201 and r.json()["expected_document_id"] is None
+    r = await client.post("/api/knowledge/evals", headers=owner, json={"question": "rabies in cats"})
+
+    run = await _run(client, owner)
+    assert run["answerable"] == 1 and run["unanswerable"] == 2
+    assert run["hit_at_1"] == 1.0
+    assert run["no_answer_rate"] == 0.5  # "rabies in cats" still finds the price list
+    assert run["score"] == 0.75
+
+
+async def test_a_real_search_can_become_a_question(client, owner, add_knowledge):
+    doc = await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
+    await _search_titles(client, owner, "how much is rabies")
+    log_id = (await client.get("/api/knowledge/retrieval-logs", headers=owner)).json()[0]["id"]
+    r = await client.post(
+        "/api/knowledge/evals", headers=owner, json={"retrieval_log_id": log_id, "expected_document_id": doc["id"]}
+    )
+    assert r.status_code == 201
+    assert r.json()["question"] == "how much is rabies"
+
+    other = await _second_workspace(client)
+    r = await client.post("/api/knowledge/evals", headers=other, json={"retrieval_log_id": log_id})
+    assert r.status_code == 404
+
+
+async def test_expected_facts_can_be_edited(client, owner, add_knowledge):
+    doc = await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
+    case = await _add_case(client, owner, "rabies", doc["id"])
+    r = await client.patch(
+        f"/api/knowledge/evals/{case['id']}", headers=owner, json={"expected_facts": ["Rabies vaccine: 40 AZN", " "]}
+    )
+    assert r.status_code == 200 and r.json()["expected_facts"] == ["Rabies vaccine: 40 AZN"]
+    other = await _second_workspace(client)
+    assert (await client.patch(f"/api/knowledge/evals/{case['id']}", headers=other, json={})).status_code == 404
+
+
+# ---------- answer-level checks ----------
+
+
+def _verdict(facts: list[tuple[str, bool]], *, declines: bool = False) -> dict:
+    return {
+        "facts": [{"fact": f, "present": p} for f, p in facts],
+        "contradicts": False,
+        "declines": declines,
+        "note": "",
+    }
+
+
+async def test_answer_check_grades_answers_against_expected_facts(
+    client, owner, add_knowledge, fake_claude, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "knowledge_eval_concurrency", 1)
+    doc = await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
+    r = await client.post(
+        "/api/knowledge/evals",
+        headers=owner,
+        json={
+            "question": "rabies price",
+            "expected_document_id": doc["id"],
+            "expected_facts": ["Rabies vaccine costs 40 AZN"],
+        },
+    )
+    assert r.status_code == 201
+    await client.post("/api/knowledge/evals", headers=owner, json={"question": "do you sell cars?"})
+    fake = fake_claude(
+        response([tool_block("t1", "search_knowledge_base", {"queries": ["rabies price"]})], stop_reason="tool_use"),
+        response([text_block("The rabies vaccine costs 40 AZN.")]),
+        response([text_block(json.dumps(_verdict([("Rabies vaccine costs 40 AZN", True)])))]),
+        response([text_block("I'm not sure; I can ask a colleague.")]),
+        response([text_block(json.dumps(_verdict([], declines=True)))]),
+    )
+
+    run = await _run(client, owner, mode="answer")
+    assert run["answer_pass_rate"] == 1.0 and run["fact_recall"] == 1.0
+    assert run["results"][0]["answer"] == "The rabies vaccine costs 40 AZN."
+    assert run["results"][1]["passed"] is True
+    # The AI only had the knowledge tool, and the grader returned JSON to a schema.
+    assert [t["name"] for t in fake.calls[0]["tools"]] == ["search_knowledge_base"]
+    assert fake.calls[2]["output_config"]["format"]["type"] == "json_schema"
+    # Nothing was logged as an AI search, and the run counts against the AI budget.
+    assert (await client.get("/api/knowledge/retrieval-logs", headers=owner)).json() == []
+    assert (await client.get("/api/ai/usage", headers=owner)).json()["tokens_used"] > 0
+
+
+async def test_an_answer_missing_a_fact_fails(client, owner, add_knowledge, fake_claude):
+    doc = await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
+    await client.post(
+        "/api/knowledge/evals",
+        headers=owner,
+        json={"question": "rabies price", "expected_document_id": doc["id"], "expected_facts": ["40 AZN"]},
+    )
+    fake_claude(
+        response([text_block("Please call us for prices.")]),
+        response([text_block(json.dumps(_verdict([("40 AZN", False)])))]),
+    )
+    run = await _run(client, owner, mode="answer")
+    assert run["answer_pass_rate"] == 0.0 and run["results"][0]["passed"] is False
+
+
+async def test_answer_check_needs_ai_budget(client, owner, add_knowledge, fake_claude):
+    doc = await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
+    await _add_case(client, owner, "rabies", doc["id"])
+    await client.patch("/api/ai/settings", headers=owner, json={"monthly_token_limit": 0})
+    fake = fake_claude()
+    r = await client.post("/api/knowledge/evals/run", headers=owner, json={"mode": "answer"})
+    assert r.status_code == 409 and fake.calls == []
+
+
+# ---------- tuning the reranker cut-off ----------
+
+
+async def _tuning_cases(client, owner, add_knowledge):
+    prices = await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.")
+    hours = await add_knowledge("Opening hours", "We are open on Saturday until 14:00.")
+    await _add_case(client, owner, "rabies vaccination price", prices["id"])
+    await _add_case(client, owner, "saturday opening", hours["id"])
+    await client.post("/api/knowledge/evals", headers=owner, json={"question": "rabies in cats symptoms"})
+
+
+async def test_tuning_recommends_a_cut_off_that_drops_loose_matches(client, owner, add_knowledge, fake_reranker):
+    fake_reranker()
+    await _tuning_cases(client, owner, add_knowledge)
+    r = await client.post("/api/knowledge/evals/tune", headers=owner, json={})
+    assert r.status_code == 200, r.text
+    tuned = r.json()
+    rows = {row["min_score"]: row for row in tuned["rows"]}
+    assert rows[0.0]["no_answer_rate"] == 0.0  # "rabies in cats" matches the price list loosely
+    assert rows[tuned["recommended"]]["score"] == 1.0
+    assert tuned["recommended"] > tuned["current"] == get_settings().knowledge_rerank_min_score
+    assert tuned["warnings"] == ["few_cases"]
+
+    r = await client.patch("/api/knowledge/settings", headers=owner, json={"rerank_min_score": tuned["recommended"]})
+    assert r.json()["rerank_min_score"] == tuned["recommended"]
+    assert await _search_titles(client, owner, "rabies in cats symptoms") == []
+    assert await _search_titles(client, owner, "rabies vaccination price") == ["Prices"]
+
+    r = await client.patch("/api/knowledge/settings", headers=owner, json={"rerank_min_score": None})
+    assert r.json()["rerank_min_score"] is None
+    assert await _search_titles(client, owner, "rabies in cats symptoms") == ["Prices"]
+
+
+async def test_tuning_needs_a_reranker(client, owner, add_knowledge):
+    await _tuning_cases(client, owner, add_knowledge)
+    assert (await client.post("/api/knowledge/evals/tune", headers=owner, json={})).status_code == 409
+
+
+async def test_a_workspace_cut_off_does_not_affect_other_workspaces(client, owner, add_knowledge, fake_reranker):
+    fake_reranker()
+    await client.patch("/api/knowledge/settings", headers=owner, json={"rerank_min_score": 0.9})
+    other = await _second_workspace(client)
+    await add_knowledge("Prices", "Rabies vaccination costs 40 AZN.", headers=other)
+    assert await _search_titles(client, other, "rabies in cats symptoms") == ["Prices"]

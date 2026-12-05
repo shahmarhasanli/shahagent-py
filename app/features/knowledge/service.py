@@ -69,6 +69,14 @@ def keyword_vector(title: str, heading_path: str | None, text_: str, context: st
     )
 
 
+async def workspace_min_score(db: AsyncSession, tenant_id: str | None) -> float:
+    """The reranker cut-off for this workspace: its tuned value, else KNOWLEDGE_RERANK_MIN_SCORE."""
+    settings = await db.get(KnowledgeSettings, tenant_id) if tenant_id else None
+    if settings is not None and settings.rerank_min_score is not None:
+        return settings.rerank_min_score
+    return get_settings().knowledge_rerank_min_score
+
+
 async def contextual_retrieval_on(db: AsyncSession, tenant_id: str) -> bool:
     settings = await db.get(KnowledgeSettings, tenant_id)
     return bool(settings and settings.contextual_retrieval)
@@ -112,9 +120,13 @@ async def search(
     *,
     source: str = RetrievalSource.STAFF,
     conversation_id: str | None = None,
+    min_score: float | None = None,
 ) -> list[dict]:
     """Passages for one question asked in 1-3 phrasings. Commits `db` midway so no connection is
-    held during the rerank call; don't call it with unsaved changes in the session."""
+    held during the rerank call; don't call it with unsaved changes in the session.
+
+    `min_score` overrides the reranker cut-off (the workspace's tuned value, else
+    KNOWLEDGE_RERANK_MIN_SCORE); evaluation tuning passes 0 to see every candidate's score."""
     s = get_settings()
     queries = clean_queries(queries)
     if not queries:
@@ -132,6 +144,8 @@ async def search(
         )
 
     reranker = rerank.get_reranker()
+    if min_score is None and reranker is not None:
+        min_score = await workspace_min_score(db, tenant_id)
     pool, neighbours = await _candidates(
         db, queries, vectors, top_k, audience, use_similarity_cut=reranker is None, trace=trace
     )
@@ -141,7 +155,7 @@ async def search(
     if reranker is not None and pool:
         before = embeddings.tokens_of(reranker)
         try:
-            pool = await _rerank(reranker, queries, pool, s.knowledge_rerank_min_score)
+            pool = await _rerank(reranker, queries, pool, min_score)
             reranked = True
             trace.stage("rerank", model=reranker.model, kept=len(pool))
         except Exception as e:  # provider down or bad response: keep the fusion order

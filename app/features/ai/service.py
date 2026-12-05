@@ -71,6 +71,13 @@ def claude_client():
     return agent.get_client()
 
 
+async def answer_for_eval(tenant_id: str, question: str) -> tuple[str, AiRun]:
+    """The customer AI's answer to one question, with only the knowledge tool (see agent.answer_question)."""
+    from app.features.ai import agent  # agent imports this module
+
+    return await agent.answer_question(tenant_id, question)
+
+
 async def budget_exceeded(tenant_id: str) -> bool:
     async with tenant_session(tenant_id) as db:
         return (await monthly_usage(db, await get_ai_settings(db))).exceeded

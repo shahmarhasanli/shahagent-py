@@ -37,6 +37,9 @@ class KnowledgeSettingsOut(BaseModel):
     contextual_retrieval: bool
     context_model: str  # the model that writes chunk contexts (KNOWLEDGE_CONTEXT_MODEL)
     queued_documents: int = 0  # documents queued for re-indexing by this change
+    rerank_min_score: float | None = None  # the workspace's own cut-off; None uses the default
+    default_rerank_min_score: float = 0.0  # KNOWLEDGE_RERANK_MIN_SCORE
+    reranker_enabled: bool = False
 
 
 class EvalCaseOut(BaseModel):
@@ -44,6 +47,7 @@ class EvalCaseOut(BaseModel):
 
     id: str
     question: str
-    expected_document_id: str
+    expected_document_id: str | None  # None: the knowledge base should have no answer
     expected_document_title: str | None = None
+    expected_facts: list[str] = []
     created_at: datetime

@@ -13,9 +13,16 @@ run a few at a time. Tokens count against the workspace's monthly AI budget (pur
 
 Turned on per workspace (`PATCH /api/knowledge/settings`). Contexts are kept with the chunks and
 reused when a document is reindexed, as long as the chunk and the model are unchanged.
+
+Large documents (KNOWLEDGE_CONTEXT_BATCH_MIN_CHUNKS new contexts or more) go through the Message
+Batches API instead: half the price and no load on the live rate limits, but it takes minutes to an
+hour. ingestion.py indexes the document without context meanwhile and re-indexes it with the
+batch's results (`submit_batch`, `batch_ended`, `collect_batch`).
 """
 
 import asyncio
+import hashlib
+import inspect
 import logging
 from dataclasses import dataclass
 
@@ -40,6 +47,52 @@ place, period, audience) when the chunk itself doesn't say so. Write in the lang
 Answer with the context only, nothing else."""
 
 _MAX_CONTEXT_CHARS = 600
+
+
+def chunk_key(heading_path: str | None, text: str) -> str:
+    """Identifies a chunk's content across re-indexing runs (batch results are matched by it)."""
+    return hashlib.sha256(f"{heading_path or ''}\x00{text}".encode()).hexdigest()
+
+
+def _billed_input(totals: dict[str, int], cache_write_weight: float) -> int:
+    """Input tokens weighted the way they are billed: cache reads at a tenth, cache writes at
+    1.25x (5-minute cache) or 2x (1-hour cache)."""
+    return totals["input"] + round(totals["cache_write"] * cache_write_weight) + totals["cache_read"] // 10
+
+
+def _system(title: str, document: str, *, ttl: str | None = None) -> list[dict]:
+    s = get_settings()
+    if len(document) > s.knowledge_context_document_chars:
+        document = document[: s.knowledge_context_document_chars] + "\n\n[… the rest of the document is cut]"
+    cache: dict = {"type": "ephemeral", **({"ttl": ttl} if ttl else {})}
+    return [{"type": "text", "text": f"<document title={title!r}>\n{document}\n</document>", "cache_control": cache}]
+
+
+def _params(system: list[dict], chunk: str, model: str) -> dict:
+    return {
+        "model": model,
+        "max_tokens": 400,
+        "thinking": {"type": "disabled"},
+        "output_config": {"effort": get_settings().knowledge_context_effort},
+        "system": system,
+        "messages": [{"role": "user", "content": INSTRUCTIONS.format(chunk=chunk)}],
+    }
+
+
+def _usage(usage) -> dict[str, int]:
+    return {
+        "input": getattr(usage, "input_tokens", 0) or 0,
+        "output": getattr(usage, "output_tokens", 0) or 0,
+        "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0,
+        "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
+    }
+
+
+def _text(message) -> str | None:
+    if message.stop_reason == "refusal":
+        return None
+    text = " ".join(b.text for b in message.content if getattr(b, "type", None) == "text").strip()
+    return text[:_MAX_CONTEXT_CHARS] or None
 
 
 class ContextTemporarilyUnavailable(Exception):
@@ -93,15 +146,7 @@ async def write_contexts(
         )
 
     model = context_model()
-    if len(document) > s.knowledge_context_document_chars:
-        document = document[: s.knowledge_context_document_chars] + "\n\n[… the rest of the document is cut]"
-    system = [
-        {
-            "type": "text",
-            "text": f"<document title={title!r}>\n{document}\n</document>",
-            "cache_control": {"type": "ephemeral"},
-        }
-    ]
+    system = _system(title, document)
     totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     declined = 0
     unavailable: Exception | None = None
@@ -124,7 +169,7 @@ async def write_contexts(
         for key, value in usage.items():
             totals[key] += value
         if text:
-            contexts[i] = text[:_MAX_CONTEXT_CHARS]
+            contexts[i] = text
         else:
             declined += 1
 
@@ -138,7 +183,7 @@ async def write_contexts(
                 purpose=RunPurpose.KNOWLEDGE_CONTEXT,
                 model=model,
                 # Cache reads are billed at a tenth of the input price, so they count a tenth here.
-                input_tokens=totals["input"] + totals["cache_write"] + totals["cache_read"] // 10,
+                input_tokens=_billed_input(totals, 1.25),
                 output_tokens=totals["output"],
                 details=[{"document_id": document_id, "chunks": len(missing), **totals}],
             )
@@ -154,23 +199,60 @@ async def write_contexts(
 
 
 async def _context_for(system: list[dict], chunk: str, model: str) -> tuple[str | None, dict[str, int]]:
-    s = get_settings()
-    response = await ai.claude_client().beta.messages.create(
-        model=model,
-        max_tokens=400,
-        thinking={"type": "disabled"},
-        output_config={"effort": s.knowledge_context_effort},
-        system=system,
-        messages=[{"role": "user", "content": INSTRUCTIONS.format(chunk=chunk)}],
+    response = await ai.claude_client().beta.messages.create(**_params(system, chunk, model))
+    return _text(response), _usage(response.usage)
+
+
+# ---------- Message Batches ----------
+
+
+async def submit_batch(title: str, document: str, chunks: list[Chunk], indexes: list[int]) -> dict:
+    """Start a batch writing contexts for `chunks[i]` for each i in `indexes`. Returns the state to
+    keep on the document. The document is cached for an hour, since a batch can run that long."""
+    model = context_model()
+    system = _system(title, document, ttl="1h")
+    batch = await ai.claude_client().messages.batches.create(
+        requests=[{"custom_id": f"chunk-{i}", "params": _params(system, chunks[i].text, model)} for i in indexes]
     )
-    usage = response.usage
-    tokens = {
-        "input": getattr(usage, "input_tokens", 0) or 0,
-        "output": getattr(usage, "output_tokens", 0) or 0,
-        "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0,
-        "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
+    return {
+        "id": batch.id,
+        "model": model,
+        "keys": {f"chunk-{i}": chunk_key(chunks[i].heading_path, chunks[i].text) for i in indexes},
     }
-    if response.stop_reason == "refusal":
-        return None, tokens
-    text = " ".join(b.text for b in response.content if getattr(b, "type", None) == "text").strip()
-    return text or None, tokens
+
+
+async def batch_ended(state: dict) -> bool:
+    batch = await ai.claude_client().messages.batches.retrieve(state["id"])
+    return batch.processing_status == "ended"
+
+
+async def collect_batch(tenant_id: str, document_id: str, state: dict) -> dict[str, str]:
+    """Contexts from an ended batch, by chunk key. Failed, expired or declined requests are left
+    out (the caller writes those live). Usage is recorded at the batch price (half)."""
+    results = ai.claude_client().messages.batches.results(state["id"])
+    if inspect.isawaitable(results):
+        results = await results
+    contexts: dict[str, str] = {}
+    totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    failed = 0
+    async for entry in results:
+        if entry.result.type != "succeeded":
+            failed += 1
+            continue
+        message = entry.result.message
+        for key, value in _usage(message.usage).items():
+            totals[key] += value
+        text = _text(message)
+        key = state["keys"].get(entry.custom_id)
+        if text and key:
+            contexts[key] = text
+    if any(totals.values()):
+        await ai.record_usage(
+            tenant_id,
+            purpose=RunPurpose.KNOWLEDGE_CONTEXT,
+            model=state["model"],
+            input_tokens=_billed_input(totals, 2.0) // 2,
+            output_tokens=totals["output"] // 2,
+            details=[{"document_id": document_id, "batch_id": state["id"], "failed": failed, **totals}],
+        )
+    return contexts

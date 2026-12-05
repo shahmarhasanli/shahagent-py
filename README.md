@@ -183,6 +183,13 @@ dose" can be found by "rabies vaccine price" (`app/features/knowledge/context.py
   says so.
 - Contexts are stored with the chunks and reused on reindex while the chunk and the model are
   unchanged. Turning the option on or off queues every document for re-indexing.
+- Large jobs (`KNOWLEDGE_CONTEXT_BATCH_MIN_CHUNKS`, 20 new contexts or more) go through the
+  [Message Batches API](https://docs.claude.com/en/docs/build-with-claude/batch-processing): half
+  the price, no load on the live rate limits, usually done within the hour. The document is indexed
+  at once without context, so it is searchable meanwhile; a follow-up job checks the batch every
+  `KNOWLEDGE_CONTEXT_BATCH_POLL_SECONDS` (120) without using up retry attempts, then indexes again
+  with the contexts. Requests the batch failed on are written live. The document is cached for an
+  hour in batches, since they can run that long. `0` turns batches off.
 
 ### AI usage beyond Claude
 
@@ -201,12 +208,38 @@ only pays for what differs. After migration 0005 every document is re-indexed on
 
 ### Evaluation sets
 
-Staff can save questions with the document that should answer them (`POST /api/knowledge/evals`)
-and run them all (`POST /api/knowledge/evals/run`, as `customer` by default). The run reports hit@1,
-hit@k, MRR and each question's rank and returned documents, so the effect of a change in documents,
-settings or contextual retrieval can be measured. Runs are not written to the retrieval log. The
-staff knowledge page has the same "Search quality checks". `tests/test_knowledge_quality.py` runs a
-small EN/AZ dataset through the same endpoint on every test run.
+Staff save questions with what should happen (`POST /api/knowledge/evals`, edit with `PATCH`):
+
+- **Answerable**: the document that should answer it, and optionally the facts a correct answer
+  states ("Rabies vaccine costs 40 AZN").
+- **Unanswerable**: no document. Search should return nothing and the AI should say it doesn't
+  know. These keep the checks and the tuning honest.
+- **From real traffic**: pass `retrieval_log_id` instead of a question, or use "Save as quality
+  check" on a recent search in the staff app, to turn what customers actually asked into a check.
+
+`POST /api/knowledge/evals/run` runs them all (as `customer` by default; not written to the
+retrieval log):
+
+- `mode: "retrieval"`: hit@1, hit@k and MRR over answerable questions, `no_answer_rate` over
+  unanswerable ones, and `score` (their average).
+- `mode: "answer"`: the customer AI also answers each question (knowledge tool only, nothing saved
+  or sent), and Claude (`KNOWLEDGE_EVAL_JUDGE_MODEL`, default `AI_MODEL`) grades it against the
+  expected facts with a JSON-schema result. Reports `answer_pass_rate` and `fact_recall`. Uses the AI
+  token budget (409 when it is spent), at most 50 questions.
+
+`tests/test_knowledge_quality.py` runs a small EN/AZ dataset through the same endpoint on every
+test run.
+
+### Tuning the relevance cut-off
+
+`POST /api/knowledge/evals/tune` searches every question once without a cut-off and works out the
+metrics for cut-offs from 0 to 0.7. Results are sorted by score, so a higher cut-off keeps a prefix
+of the same list and needs no new searches. It recommends the best `score` (the stricter value on a
+tie) and warns about too few questions (`few_cases`, under 10) or no unanswerable ones
+(`no_unanswerable`: then nothing argues for a lower cut-off). `PATCH /api/knowledge/settings
+{"rerank_min_score": 0.4}` applies it to the workspace (`null` returns to
+`KNOWLEDGE_RERANK_MIN_SCORE`); the staff page has a button for it. Needs the reranker. Chunk size
+and other ingestion settings need a re-index per value, so they aren't tuned this way.
 
 ## Quick tour
 

@@ -20,6 +20,8 @@ DYNAMIC = {
     "audience_": ["staff", "customer"],
     "source_": ["ai", "staff_search"],
     "provider_purpose_": ["embedding", "rerank"],
+    "eval_mode_": ["retrieval", "answer"],
+    "tune_warning_": ["few_cases", "no_unanswerable"],
     "sender_": ["contact", "ai", "employee", "system"],
     "channel_": ["web_widget", "email", "phone", "whatsapp", "telegram", "instagram", "messenger"],
     "role_": ["owner", "admin", "agent"],

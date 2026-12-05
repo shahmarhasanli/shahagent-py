@@ -69,6 +69,17 @@ class Settings(BaseSettings):
     knowledge_context_effort: str = "low"
     knowledge_context_concurrency: int = 4
     knowledge_context_document_chars: int = 200_000
+    # Documents needing at least this many new contexts get them from a Message Batch (half the
+    # price, usually done within the hour): the document is indexed at once without context and
+    # re-indexed with it when the batch ends, polled every ..._poll_seconds. 0 turns batches off.
+    knowledge_context_batch_min_chunks: int = 20
+    knowledge_context_batch_poll_seconds: int = 120
+
+    # Answer-level evaluations: the customer AI answers each saved question and Claude grades the
+    # answer against its expected facts (billed to the workspace's AI budget).
+    knowledge_eval_judge_model: str | None = None  # defaults to ai_model
+    knowledge_eval_judge_effort: str = "low"
+    knowledge_eval_concurrency: int = 4
 
     # Embeddings for semantic knowledge search (Voyage AI). Without a key, search is keyword-only.
     voyage_api_key: str | None = None
