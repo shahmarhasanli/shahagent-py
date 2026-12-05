@@ -12,7 +12,7 @@ Adding a feature = create the folder and add its name to FEATURE_PACKAGES.
 from dataclasses import dataclass
 
 # Order is the navigation order. "auth" has no nav entry: it is the signed-out page.
-FEATURE_PACKAGES = ["auth", "conversations", "contacts", "knowledge", "ai", "widget", "workspaces"]
+FEATURE_PACKAGES = ["auth", "conversations", "contacts", "knowledge", "ai", "widget", "workspaces", "roles"]
 
 
 @dataclass(frozen=True)

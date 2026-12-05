@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.tenancy import set_session_tenant
 from app.db import get_db
-from app.features.roles.service import effective_permissions
+from app.features.roles.service import effective_permissions, member_custom_roles
 from app.features.workspaces.models import Membership, Role, Tenant, User
 from app.security import decode_token
 
@@ -71,8 +71,13 @@ async def get_tenant_context(
     if tenant.is_suspended:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Workspace is suspended")
     set_session_tenant(db, tenant.id)
+    custom = await member_custom_roles(db, user.id)
     return TenantContext(
-        tenant=tenant, user=user, role=membership.role, permissions=effective_permissions(membership.role)
+        tenant=tenant,
+        user=user,
+        role=membership.role,
+        permissions=effective_permissions(membership.role, [perms for _, perms in custom]),
+        role_ids=frozenset(role_id for role_id, _ in custom),
     )
 
 

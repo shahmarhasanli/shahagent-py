@@ -9,7 +9,7 @@ STRINGS = {
         "file": "File (PDF, Word, Excel, PowerPoint, HTML, TXT, MD, CSV or JSON)",
         "file_help": "Scanned PDF pages are read by the AI and count towards the monthly AI token limit.",
         "visibility": "Who can see it",
-        "visibility_help": "New documents are for staff only. Choose \"AI can use with customers\" when the AI "
+        "visibility_help": 'New documents are for staff only. Choose "AI can use with customers" when the AI '
         "may answer customers from this document.",
         "visibility_internal": "Staff only",
         "visibility_customer_safe": "AI can use with customers",
@@ -108,7 +108,7 @@ STRINGS = {
         "file_help": "Skan edilmiş PDF səhifələrini AI oxuyur və bu, aylıq AI token limitinə daxildir.",
         "visibility": "Kim görə bilər",
         "visibility_help": "Yeni sənədlər yalnız əməkdaşlar üçündür. AI bu sənədə əsasən müştərilərə cavab verə "
-        "bilərsə, \"AI müştərilərlə istifadə edə bilər\" seçin.",
+        'bilərsə, "AI müştərilərlə istifadə edə bilər" seçin.',
         "visibility_internal": "Yalnız əməkdaşlar",
         "visibility_customer_safe": "AI müştərilərlə istifadə edə bilər",
         "visibility_public": "İctimai (AI müştərilərlə istifadə edə bilər)",
