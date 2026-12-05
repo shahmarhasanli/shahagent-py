@@ -10,10 +10,12 @@ how the agent works.
 
 ```powershell
 uv sync --all-groups
-uv run pytest                     # Claude is faked, no API key needed
+docker compose up -d db           # PostgreSQL + pgvector; the app and the tests need it
+uv run pytest                     # Claude and embeddings are faked, no API keys needed
 uv run ruff check .               # lint (a hook also runs ruff on every .py file Claude edits)
 uv run ruff format .
-uv run uvicorn app.main:app --reload --port 8000
+uv run uvicorn app.main:app --reload --port 8000              # applies pending migrations on startup
+uv run alembic revision --autogenerate -m "what changed"      # after any models.py change; review it
 uv run --group frontend streamlit run frontend/app.py   # staff UI on 8501, needs the API
 ```
 

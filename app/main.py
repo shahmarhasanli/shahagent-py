@@ -16,7 +16,7 @@ logging.basicConfig(level=logging.INFO)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # Creates tables on startup. For production schema changes, add Alembic migrations.
+    # Applies Alembic migrations on startup unless DB_AUTO_MIGRATE=false (see app.db.init_db).
     if len(get_settings().jwt_secret) < 32:
         logging.warning("JWT_SECRET is short or default; set a random 32+ char value in .env before deploying.")
     await init_db()

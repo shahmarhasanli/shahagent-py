@@ -30,3 +30,6 @@ These load when you work in `app/features/`.
 - Close the session (`await db.close()`) before long work: streaming responses and agent runs.
 - Async all the way: no blocking I/O in endpoints (use `await`, or `run_in_threadpool` for CPU
   or sync library work such as PDF parsing of big files).
+- Any change to `models.py` needs a migration in `migrations/versions/`
+  (`uv run alembic revision --autogenerate -m "..."`, then review it). Never edit a migration
+  that has already been applied somewhere; add a new one.

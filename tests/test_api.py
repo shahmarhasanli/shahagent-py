@@ -54,6 +54,35 @@ async def test_knowledge_search_ranks_relevant_chunk(client, owner):
     assert hits and "Rabies" in hits[0]["text"]
 
 
+async def test_knowledge_search_finds_meaning_without_shared_words(client, owner, fake_embedder):
+    fake = fake_embedder()
+    await client.post(
+        "/api/knowledge/documents/text",
+        headers=owner,
+        json={"title": "Prices", "content": "Rabies vaccination costs 40 AZN."},
+    )
+    await client.post(
+        "/api/knowledge/documents/text",
+        headers=owner,
+        json={"title": "Grooming", "content": "A full groom is 60 AZN."},
+    )
+    hits = (await client.get("/api/knowledge/search?q=how much is the jab", headers=owner)).json()
+    assert [h["document_title"] for h in hits] == ["Prices"]
+    assert ("document", "query") == (fake.calls[0][1], fake.calls[-1][1])
+
+
+async def test_knowledge_search_falls_back_to_keywords_when_embeddings_fail(client, owner, fake_embedder):
+    fake_embedder(fail=True)
+    r = await client.post(
+        "/api/knowledge/documents/text",
+        headers=owner,
+        json={"title": "Prices", "content": "Rabies vaccination costs 40 AZN."},
+    )
+    assert r.status_code == 201 and r.json()["status"] == "ready"
+    hits = (await client.get("/api/knowledge/search?q=rabies", headers=owner)).json()
+    assert hits and "Rabies" in hits[0]["text"]
+
+
 async def test_agent_uses_tools_then_replies(client, owner, fake_claude):
     await client.post(
         "/api/knowledge/documents/text",

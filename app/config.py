@@ -7,7 +7,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_parse_none_str="none")
 
     app_name: str = "ShahAgent"
-    database_url: str = "sqlite+aiosqlite:///./shahagent.db"
+    # PostgreSQL with the pgvector extension (docker compose up -d db starts one locally).
+    database_url: str = "postgresql+asyncpg://shahagent:shahagent@localhost:5432/shahagent"
+    # Apply Alembic migrations on startup. Turn off when a deploy step runs `alembic upgrade head`.
+    db_auto_migrate: bool = True
 
     jwt_secret: str = "change-me"
     jwt_algorithm: str = "HS256"
@@ -38,6 +41,14 @@ class Settings(BaseSettings):
     knowledge_chunk_chars: int = 1200
     knowledge_chunk_overlap: int = 150
     knowledge_top_k: int = 5
+
+    # Embeddings for semantic knowledge search (Voyage AI). Without a key, search is keyword-only.
+    voyage_api_key: str | None = None
+    embedding_model: str = "voyage-4"
+    # Fixed when the table is created: changing it needs a migration and re-embedding every chunk.
+    embedding_dimensions: int = 1024
+    # Semantic hits below this cosine similarity are dropped, so unrelated questions return nothing.
+    knowledge_min_similarity: float = 0.3
 
     @property
     def cors_origin_list(self) -> list[str]:

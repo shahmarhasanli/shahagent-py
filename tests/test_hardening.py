@@ -75,6 +75,16 @@ async def test_cannot_write_into_another_workspace(client, owner):
             await db.flush()
 
 
+async def test_other_workspace_cannot_find_knowledge_by_meaning(client, owner, fake_embedder):
+    fake_embedder()
+    await client.post(
+        "/api/knowledge/documents/text", headers=owner, json={"title": "Prices", "content": "Rabies vaccination 40 AZN"}
+    )
+    other = await _second_workspace(client)
+    assert (await client.get("/api/knowledge/search?q=jab", headers=owner)).json()
+    assert (await client.get("/api/knowledge/search?q=jab", headers=other)).json() == []
+
+
 # ---------- 2. widget abuse limits + AI budget ----------
 
 

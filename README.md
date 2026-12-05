@@ -9,14 +9,17 @@ one module at a time.
 
 ```powershell
 cd shahagent-py
-copy .env.example .env      # then set ANTHROPIC_API_KEY and JWT_SECRET
+copy .env.example .env      # then set ANTHROPIC_API_KEY, JWT_SECRET and (optional) VOYAGE_API_KEY
+docker compose up -d db     # PostgreSQL 17 with pgvector on localhost:5432
 uv sync
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
 - API docs: http://localhost:8000/docs
 - Widget test page: http://localhost:8000/demo/widget?key=<widget_key>
-- Tests (no API key needed, Claude is faked): `uv run pytest`
+- Tests (no API keys needed, Claude and embeddings are faked): `uv run pytest`. They need the
+  database container running and use a separate `shahagent_test` database, created on first run
+  (override with `TEST_DATABASE_URL`).
 
 ### Staff app (Streamlit)
 
@@ -33,8 +36,45 @@ and usage, web widgets and the team. It only talks to the API (`SHAHAGENT_API_UR
 by polling every few seconds instead of using the SSE stream. UI strings live in each feature's
 `strings.py` (EN and AZ; a test fails if one is missing).
 
-SQLite is used by default. For Postgres, run `uv sync --extra postgres` and set
-`DATABASE_URL=postgresql+asyncpg://...`.
+### Database
+
+PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension (0.8 or newer).
+`docker-compose.yml` starts one with user, password and database all set to `shahagent`, which
+matches the default `DATABASE_URL`. For another server set
+`DATABASE_URL=postgresql+asyncpg://user:pass@host:5432/db`. The first migration runs
+`CREATE EXTENSION IF NOT EXISTS vector`, so its role must be allowed to (or create the extension
+once by hand).
+
+### Migrations (Alembic)
+
+The schema lives in `migrations/versions/`. On startup the app applies any pending migrations
+(`DB_AUTO_MIGRATE=true`, the default). With several workers or a deploy pipeline, set it to
+`false` and run the upgrade as a deploy step instead, so it runs once.
+
+```powershell
+uv run alembic upgrade head                                  # apply pending migrations
+uv run alembic revision --autogenerate -m "add tasks table"  # after changing models; review the file
+uv run alembic downgrade -1                                  # undo the last one
+uv run alembic check                                         # fails if models and DB differ
+```
+
+Autogenerate is a draft: read it before committing. It doesn't handle extensions, data changes
+or renames (it sees a drop plus an add), and it can miss changes to pgvector or generated columns.
+The tests build their database from the migrations, and `tests/test_migrations.py` fails when a
+model changes without a migration.
+
+A database created before migrations existed (by the old `create_all` startup) stops the app
+with a clear error. If its schema is current, run `uv run alembic stamp head` once; otherwise
+recreate it.
+
+### Knowledge search
+
+Search is hybrid: Postgres full-text search for keywords plus pgvector similarity over
+[Voyage AI](https://docs.voyageai.com/) embeddings (`VOYAGE_API_KEY`, `EMBEDDING_MODEL`, default
+`voyage-4`). The two result lists are merged with reciprocal rank fusion. Without a key, or if the
+embeddings call fails, chunks are saved without vectors and search is keyword-only. Chunks saved
+without vectors stay keyword-only until they are re-uploaded. `EMBEDDING_DIMENSIONS` (default
+1024) is fixed when the table is created, so changing it means a migration and re-embedding.
 
 ## Quick tour
 
@@ -58,7 +98,7 @@ Feature names match ShahAgent-BE's `Features/<Module>`, and a slice matches a BE
 app/
   main.py                 FastAPI app, CORS, mounts every feature router
   config.py               settings from .env
-  db.py                   engine, session, Base
+  db.py                   engine, session, Base, run_migrations
   security.py             password hashing, JWTs (access, widget session, stream ticket)
   core/
     tenancy.py            automatic workspace isolation (see below)
@@ -81,12 +121,13 @@ app/
     auth/                 register, login
     conversations/        conversations, messages, staff inbox
     ai/                   agent loop, tools, settings, usage + budgets, run log
-    knowledge/            chunking, PDF/text extraction, BM25 search
+    knowledge/            chunking, PDF/text extraction, embeddings, hybrid search (FTS + pgvector)
     widget/               widget admin + public visitor API
 frontend/                 Streamlit staff app
   app.py                  shell: sidebar and navigation built from the feature list
   core/                   HTTP client, i18n, UI helpers
   features/<module>/      api.py (calls), page.py (UI), strings.py (EN + AZ), PAGE spec
+migrations/               Alembic: env.py (async) and versions/ (one file per schema change)
 static/widget-demo.html
 tests/
 ```
@@ -168,9 +209,9 @@ To add a tool, write a handler in `app/features/ai/tools.py` and register it in 
 | .NET ShahAgent-BE | This port |
 |---|---|
 | A separate database per tenant | One shared database, filtered automatically by `tenant_id` |
-| Qdrant vectors + BM25 | BM25 only, computed at query time (add pgvector/Qdrant when the KB grows) |
+| Qdrant vectors + BM25 | pgvector + Postgres full-text search in the main database, so the tenant filter covers vectors too |
 | Redis pub/sub, locks, Quartz jobs | In-process SSE, locks, rate limits and FastAPI background tasks (fine for one worker; move to Redis + a job queue to scale) |
-| EF migrations | `create_all` on startup (add Alembic before production) |
+| EF migrations | Alembic migrations, applied on startup or as a deploy step |
 | About 50 modules | Core only: auth, workspaces, contacts, conversations, AI, KB, web widget |
 
 Next modules to port, in a sensible order: WhatsApp/Telegram/Instagram channels (they call the

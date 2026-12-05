@@ -1,26 +1,60 @@
 import os
-import tempfile
 from types import SimpleNamespace
 
-_tmp = tempfile.mkdtemp()
-os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_tmp}/test.db"
+# Tests need PostgreSQL with pgvector (docker compose up -d db, or TEST_DATABASE_URL). The test
+# database is created on first run and rebuilt from the migrations at the start of every run.
+TEST_DATABASE_URL = os.environ.get(
+    "TEST_DATABASE_URL", "postgresql+asyncpg://shahagent:shahagent@localhost:5432/shahagent_test"
+)
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["JWT_SECRET"] = "test-secret-test-secret-test-secret"
+os.environ["VOYAGE_API_KEY"] = ""  # no real embeddings calls; tests install a fake embedder
 
+import httpx  # noqa: E402
 import pytest  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
+from sqlalchemy import make_url, text  # noqa: E402
+from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 
+from app.config import get_settings  # noqa: E402
 from app.core.ratelimit import limiter  # noqa: E402
-from app.db import Base, engine  # noqa: E402
+from app.db import Base, engine, run_migrations  # noqa: E402
 from app.features.ai import agent  # noqa: E402
+from app.features.knowledge import embeddings  # noqa: E402
 from app.main import app  # noqa: E402
 
 
-@pytest.fixture(autouse=True)
-async def fresh_db():
-    limiter.reset()
+async def _create_test_database() -> None:
+    url = make_url(TEST_DATABASE_URL)
+    admin = create_async_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    try:
+        async with admin.connect() as conn:
+            exists = await conn.scalar(text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": url.database})
+            if not exists:
+                await conn.execute(text(f'CREATE DATABASE "{url.database}"'))
+    finally:
+        await admin.dispose()
+
+
+@pytest.fixture(scope="session", autouse=True)
+async def database():
+    """Empty the test database, then build it with the Alembic migrations (not create_all), so a
+    broken or missing migration fails the run."""
+    await _create_test_database()
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(text("DROP SCHEMA public CASCADE"))
+        await conn.execute(text("CREATE SCHEMA public"))
+    await run_migrations()
+    yield
+    await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+async def fresh_db(database):
+    limiter.reset()
+    tables = ", ".join(f'"{t.name}"' for t in Base.metadata.sorted_tables)
+    async with engine.begin() as conn:
+        await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
     yield
 
 
@@ -80,6 +114,44 @@ def fake_claude(monkeypatch):
     def install(*responses):
         fake = FakeClaude(responses)
         monkeypatch.setattr(agent, "get_client", lambda: fake)
+        return fake
+
+    return install
+
+
+# ---------- fake embeddings ----------
+
+# Words in one group share a direction, so "jab" finds "vaccination" with no word in common.
+_CONCEPTS = [{"rabies", "vaccination", "vaccine", "jab", "shot"}, {"open", "opening", "hours", "saturday"}]
+
+
+class FakeEmbedder:
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.calls: list[tuple[list[str], str]] = []
+
+    async def embed(self, texts, input_type):
+        self.calls.append((list(texts), input_type))
+        if self.fail:
+            raise httpx.ConnectError("embeddings provider unreachable")
+        return [self._vector(t) for t in texts]
+
+    @staticmethod
+    def _vector(text_):
+        words = set(text_.lower().replace("?", " ").replace(".", " ").split())
+        vec = [0.0] * get_settings().embedding_dimensions
+        for axis, group in enumerate(_CONCEPTS):
+            vec[axis] = float(len(words & group))
+        if not any(vec):
+            vec[-1] = 1.0  # unrelated text points somewhere else entirely
+        return vec
+
+
+@pytest.fixture
+def fake_embedder(monkeypatch):
+    def install(fail: bool = False):
+        fake = FakeEmbedder(fail)
+        monkeypatch.setattr(embeddings, "get_embedder", lambda: fake)
         return fake
 
     return install

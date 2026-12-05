@@ -1,4 +1,4 @@
-"""GET /knowledge/search: BM25 search over the knowledge base (the same search the AI tool uses)."""
+"""GET /knowledge/search: hybrid keyword + semantic search over the knowledge base (the same search the AI tool uses)."""
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel

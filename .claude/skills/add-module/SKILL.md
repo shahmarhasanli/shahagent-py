@@ -35,8 +35,10 @@ router.py        composes slices:
 Then add `"<module>"` to `FEATURES` in `app/features/__init__.py`. That loads its models and
 mounts its router under `/api`; `main.py` needs no change.
 
-Tables are created by `create_all` on startup. A new column on an existing table won't appear in
-an existing `shahagent.db`: tell the user to delete the local DB, or add Alembic first.
+New tables and columns need an Alembic migration. With the database at head, run
+`uv run alembic revision --autogenerate -m "<module>: add <tables>"`, then read the file in
+`migrations/versions/`. Fix what autogenerate gets wrong (renames, data changes, extensions,
+enum types to drop on downgrade). `tests/test_migrations.py` fails if a model has no migration.
 
 ## 3. Tests
 
