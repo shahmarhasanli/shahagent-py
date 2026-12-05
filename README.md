@@ -575,6 +575,36 @@ customer conversations to the tracing backend, so only point it at one you run y
 run and model-call durations, tool calls by outcome, knowledge search time, and waiting ingestion
 jobs and refund approvals. No metric has a workspace label.
 
+### Local observability stack
+
+`docker-compose.yml` has an optional `observability` profile with Jaeger, Prometheus and Grafana for
+the API running on your machine (`observability/` holds their config):
+
+```powershell
+uv sync --all-groups                               # includes the observability group
+docker compose --profile observability up -d       # docker compose up -d db still starts only the database
+```
+
+Add to `.env`, then restart the API (`--reload` doesn't re-read `.env`):
+
+```
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+METRICS_ENABLED=true
+METRICS_TOKEN=<a long random string>
+```
+
+| Tool | URL | What it shows |
+|---|---|---|
+| Jaeger | http://localhost:16686 | Traces: requests, SQL, `invoke_agent` → `chat <model>` / `execute_tool <name>`. Kept in memory only |
+| Prometheus | http://localhost:9090 | Raw metrics; `/targets` shows whether the scrape works, `/alerts` the rules in `observability/alerts.yml` |
+| Grafana | http://localhost:3300 | "shahagent-py: AI overview" dashboard (cost, runs, tokens, model and tool times, queues); Jaeger is also a data source |
+
+- Prometheus reads `METRICS_TOKEN` from `.env` through Compose, so the token isn't in any committed
+  file. After changing it, run `docker compose --profile observability up -d --force-recreate prometheus`.
+- It scrapes `host.docker.internal:8000`, so the API must listen on port 8000.
+- Grafana allows anonymous admin access and every port is bound to `127.0.0.1`. This setup is for
+  local development; in production use your own Prometheus, Grafana and alert routing.
+
 ## Differences from the .NET app
 
 | .NET ShahAgent-BE | This port |

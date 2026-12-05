@@ -1,0 +1,45 @@
+# Alert rules, shown on Prometheus's Alerts page (http://localhost:9090/alerts). Locally there is no
+# Alertmanager; in production send them to one. Thresholds are starting points: tune them.
+groups:
+  - name: shahagent-ai
+    rules:
+      - alert: ShahagentApiDown
+        expr: up{job="shahagent-py"} == 0
+        for: 2m
+        annotations:
+          summary: Prometheus can't scrape shahagent-py (API down, METRICS_ENABLED off or wrong METRICS_TOKEN)
+
+      - alert: AiRunErrors
+        expr: sum(increase(ai_runs_total{status="error"}[15m])) > 3
+        for: 5m
+        annotations:
+          summary: "{{ $value }} AI runs failed in the last 15 minutes"
+
+      - alert: AiModelCallsSlow
+        expr: histogram_quantile(0.95, sum by (le, model) (rate(ai_model_call_duration_seconds_bucket[10m]))) > 40
+        for: 10m
+        annotations:
+          summary: "95% of {{ $labels.model }} calls take up to {{ $value }}s"
+
+      - alert: AiCostHigh
+        expr: sum(increase(ai_cost_usd_total[1h])) > 20
+        annotations:
+          summary: "AI cost ${{ $value }} in the last hour"
+
+      - alert: AiToolErrors
+        expr: sum by (tool) (increase(ai_tool_calls_total{outcome="error"}[15m])) > 10
+        for: 5m
+        annotations:
+          summary: "Tool {{ $labels.tool }} failed {{ $value }} times in 15 minutes"
+
+      - alert: KnowledgeIngestionBacklog
+        expr: knowledge_ingestion_jobs_waiting > 20
+        for: 30m
+        annotations:
+          summary: "{{ $value }} knowledge ingestion jobs waiting for 30 minutes"
+
+      - alert: RefundApprovalsWaiting
+        expr: ai_refund_approvals_waiting > 0
+        for: 4h
+        annotations:
+          summary: "{{ $value }} refund approvals waiting for staff for over 4 hours"

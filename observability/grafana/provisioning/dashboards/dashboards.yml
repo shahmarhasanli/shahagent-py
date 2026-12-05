@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: shahagent-py
+    folder: shahagent-py
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

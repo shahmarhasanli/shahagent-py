@@ -1,4 +1,9 @@
 # Local PostgreSQL with pgvector for development and tests:  docker compose up -d db
+#
+# Optional local observability (Jaeger, Prometheus, Grafana) for the API running on the host:
+#   docker compose --profile observability up -d
+# Jaeger UI http://localhost:16686, Prometheus http://localhost:9090, Grafana http://localhost:3300.
+# See "Local observability stack" in README.md for the .env settings the API needs.
 services:
   db:
     image: pgvector/pgvector:pg17
@@ -16,5 +21,55 @@ services:
       timeout: 5s
       retries: 30
 
+  # Traces: the API sends OTLP over HTTP to localhost:4318 (OTEL_EXPORTER_OTLP_ENDPOINT).
+  # Traces are kept in memory and lost when the container stops.
+  jaeger:
+    image: jaegertracing/jaeger:latest
+    profiles: [observability]
+    ports:
+      - "127.0.0.1:16686:16686" # UI
+      - "127.0.0.1:4318:4318" # OTLP over HTTP
+
+  # Metrics: scrapes the API's /metrics on the host with METRICS_TOKEN from .env.
+  prometheus:
+    image: prom/prometheus:latest
+    profiles: [observability]
+    ports:
+      - "127.0.0.1:9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # Linux; Docker Desktop already has it
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - promdata:/prometheus
+    configs:
+      - source: metrics_token
+        target: /etc/prometheus/metrics_token
+
+  # Dashboards: Prometheus and Jaeger are provisioned as data sources, plus an "AI overview"
+  # dashboard. Anonymous admin access, so the ports are bound to localhost only.
+  grafana:
+    image: grafana/grafana:latest
+    profiles: [observability]
+    depends_on: [prometheus, jaeger]
+    ports:
+      - "127.0.0.1:3300:3000" # 3000 is the staff web app
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+
+# The scrape token comes from METRICS_TOKEN in .env (Compose reads it for interpolation), so it
+# never lands in a committed file.
+configs:
+  metrics_token:
+    content: ${METRICS_TOKEN:-}
+
 volumes:
   pgdata:
+  promdata:
+  grafanadata:
