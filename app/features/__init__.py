@@ -17,7 +17,7 @@ import importlib
 
 from fastapi import APIRouter
 
-FEATURES = ["workspaces", "auth", "contacts", "conversations", "ai", "knowledge", "widget"]
+FEATURES = ["workspaces", "roles", "auth", "contacts", "conversations", "ai", "knowledge", "widget"]
 
 
 def load_models() -> None:

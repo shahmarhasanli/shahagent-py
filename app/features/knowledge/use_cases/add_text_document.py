@@ -1,4 +1,4 @@
-"""POST /knowledge/documents/text: add pasted text to the knowledge base (admins).
+"""POST /knowledge/documents/text: add pasted text to the knowledge base (knowledge.manage).
 
 The text is stored as a Markdown file and indexed in the background, like an upload: the
 response is 202 with status "uploaded". Poll GET /knowledge/documents until it is "ready".
@@ -7,8 +7,9 @@ response is 202 with status "uploaded". Poll GET /knowledge/documents until it i
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
-from app.core.deps import DB, AdminCtx
+from app.core.deps import DB
 from app.features.knowledge import ingestion
+from app.features.knowledge.dependencies import KnowledgeManagerCtx
 from app.features.knowledge.schemas import KnowledgeDocumentOut, VisibilityValue
 
 router = APIRouter()
@@ -22,7 +23,7 @@ class KnowledgeTextIn(BaseModel):
 
 
 @router.post("/documents/text", response_model=KnowledgeDocumentOut, status_code=status.HTTP_202_ACCEPTED)
-async def create_text_document(body: KnowledgeTextIn, ctx: AdminCtx, db: DB):
+async def create_text_document(body: KnowledgeTextIn, ctx: KnowledgeManagerCtx, db: DB):
     return await ingestion.create_document(
         db,
         title=body.title,

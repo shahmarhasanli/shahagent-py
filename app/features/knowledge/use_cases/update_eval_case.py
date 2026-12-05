@@ -1,11 +1,12 @@
 """PATCH /knowledge/evals/{id}: change an evaluation question, its expected document or its
-expected facts (admins). Send `expected_document_id: null` to make it a question the knowledge
+expected facts (knowledge.manage). Send `expected_document_id: null` to make it a question the knowledge
 base should not answer."""
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
-from app.core.deps import DB, AdminCtx
+from app.core.deps import DB
+from app.features.knowledge.dependencies import KnowledgeManagerCtx
 from app.features.knowledge.models import KnowledgeDocument, KnowledgeEvalCase
 from app.features.knowledge.schemas import EvalCaseOut
 
@@ -19,7 +20,7 @@ class EvalCaseUpdate(BaseModel):
 
 
 @router.patch("/evals/{case_id}", response_model=EvalCaseOut)
-async def update_eval_case(case_id: str, body: EvalCaseUpdate, ctx: AdminCtx, db: DB):
+async def update_eval_case(case_id: str, body: EvalCaseUpdate, ctx: KnowledgeManagerCtx, db: DB):
     case = await db.get(KnowledgeEvalCase, case_id)
     if case is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Evaluation question not found")

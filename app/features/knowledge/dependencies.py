@@ -2,8 +2,12 @@
 
 from fastapi import HTTPException, status
 
-from app.core.deps import DB
+from app.core.deps import DB, requires
 from app.features.knowledge.models import KnowledgeDocument
+
+# Staff who may add, edit, delete and restrict knowledge (owners and admins, plus custom roles
+# that carry the permission).
+KnowledgeManagerCtx = requires("knowledge.manage")
 
 
 async def get_document_or_404(db: DB, document_id: str) -> KnowledgeDocument:
