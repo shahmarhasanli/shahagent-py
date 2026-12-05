@@ -87,13 +87,40 @@ def _header(conv: dict, replier: bool) -> None:
         st.rerun()
 
 
+def _draft_controls(conv_id: str, body_key: str) -> None:
+    """Draft with AI: fills the reply box with a draft written as this member (their tools and
+    knowledge). Runs before the reply box is drawn, so it can set the box's text."""
+    instruction_col, button_col = st.columns([4, 1], vertical_alignment="bottom")
+    instruction = instruction_col.text_input(
+        t("draft_instruction"), key=f"draft_instruction_{conv_id}", placeholder=t("draft_instruction_placeholder")
+    )
+    if button_col.button(t("draft_with_ai"), key=f"draft_{conv_id}", use_container_width=True):
+        with st.spinner(t("ai_thinking")):
+            result = call(api.ai_draft, conv_id, instruction)
+        if result:
+            st.session_state[body_key] = result["draft"]
+            st.session_state[f"draft_sources_{conv_id}"] = result["sources"]
+            if result["status"] != "completed" or not result["draft"]:
+                st.warning(t("draft_failed"))
+    sources = st.session_state.get(f"draft_sources_{conv_id}") or []
+    if sources:
+        st.caption(t("draft_sources") + ": " + ", ".join(s["title"] for s in sources))
+        if any(s["visibility"] == "internal" for s in sources):
+            st.warning(t("draft_uses_internal"))
+
+
 def _composer(conv_id: str) -> None:
     reply_tab, simulate_tab = st.tabs([t("reply"), t("simulate_customer")])
+    body_key = f"reply_body_{conv_id}"
+    if can("ai.draft"):
+        with reply_tab:
+            _draft_controls(conv_id, body_key)
     with reply_tab, st.form(f"reply_{conv_id}", clear_on_submit=True):
-        body = st.text_area(t("message"), height=90)
+        body = st.text_area(t("message"), height=120, key=body_key)
         internal = st.checkbox(t("internal_note"), help=t("internal_note_help"))
         if st.form_submit_button(t("send"), type="primary") and body.strip():
             call(api.send_staff_message, conv_id, body, internal)
+            st.session_state.pop(f"draft_sources_{conv_id}", None)
             st.rerun()
     with simulate_tab:
         st.caption(t("simulate_help"))
