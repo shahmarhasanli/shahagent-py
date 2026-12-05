@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from app.features.roles.service import PERMISSIONS
+
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 LANGS = ("en", "az")
 # Keys built at runtime from API enums, e.g. t(f"status_{s}").
@@ -21,6 +23,8 @@ DYNAMIC = {
     "source_": ["ai", "staff_search"],
     "provider_purpose_": ["embedding", "rerank"],
     "eval_mode_": ["retrieval", "answer"],
+    # Every permission in the backend catalog needs a label on the Roles page.
+    "permission_": [code.replace(".", "_") for code in PERMISSIONS],
     "tune_warning_": ["few_cases", "no_unanswerable"],
     "sender_": ["contact", "ai", "employee", "system"],
     "channel_": ["web_widget", "email", "phone", "whatsapp", "telegram", "instagram", "messenger"],

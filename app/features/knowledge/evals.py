@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import anthropic
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -29,6 +29,7 @@ from app.features.ai import service as ai
 from app.features.ai.models import RunPurpose
 from app.features.knowledge import rerank, service
 from app.features.knowledge.models import KnowledgeDocument, KnowledgeEvalCase, RetrievalSource
+from app.features.roles.service import NOBODY, Reader
 
 log = logging.getLogger(__name__)
 
@@ -98,11 +99,13 @@ class Graded:
     note: str | None = None
 
 
-async def load_cases(db: AsyncSession, limit: int = MAX_CASES) -> list[Case]:
+async def load_cases(db: AsyncSession, reader: Reader, limit: int = MAX_CASES) -> list[Case]:
+    """Cases the reader may see: a case about a restricted document they can't read is left out."""
     rows = (
         await db.execute(
             select(KnowledgeEvalCase, KnowledgeDocument.title)
             .outerjoin(KnowledgeDocument, KnowledgeDocument.id == KnowledgeEvalCase.expected_document_id)
+            .where(or_(KnowledgeDocument.id.is_(None), service.readable(reader)))
             .order_by(KnowledgeEvalCase.created_at)
             .limit(limit)
         )
@@ -142,10 +145,17 @@ def metrics(cases: list[Case], hits_per_case: list[list[dict]]) -> dict:
 
 
 async def search_all(
-    db: AsyncSession, cases: list[Case], top_k: int, audience: str, min_score: float | None = None
+    db: AsyncSession,
+    cases: list[Case],
+    top_k: int,
+    audience: str,
+    min_score: float | None = None,
+    reader: Reader = NOBODY,
 ) -> list[list[dict]]:
     return [
-        await service.search(db, c.question, top_k, audience, source=RetrievalSource.EVAL, min_score=min_score)
+        await service.search(
+            db, c.question, top_k, audience, source=RetrievalSource.EVAL, min_score=min_score, reader=reader
+        )
         for c in cases
     ]
 
@@ -228,11 +238,11 @@ async def _judge(case: Case, answer: str) -> tuple[dict, int, int]:
 # ---------- tuning ----------
 
 
-async def tune(db: AsyncSession, cases: list[Case], top_k: int, audience: str) -> dict:
+async def tune(db: AsyncSession, cases: list[Case], top_k: int, audience: str, reader: Reader = NOBODY) -> dict:
     if rerank.get_reranker() is None:
         raise NoReranker
     current = await service.workspace_min_score(db, session_tenant(db))
-    unfiltered = await search_all(db, cases, top_k, audience, min_score=0.0)
+    unfiltered = await search_all(db, cases, top_k, audience, min_score=0.0, reader=reader)
     rows = []
     for threshold in sorted({*THRESHOLDS, round(current, 3)}):
         kept = [[h for h in hits if h["score"] >= threshold] for hits in unfiltered]

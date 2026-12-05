@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from app.config import get_settings
 from app.core.deps import DB, Ctx
 from app.features.knowledge import evals, service
+from app.features.knowledge.dependencies import reader_of
 
 router = APIRouter()
 
@@ -65,8 +66,9 @@ class EvalRunOut(BaseModel):
 async def run_evals(ctx: Ctx, db: DB, body: EvalRunRequest | None = None):
     body = body or EvalRunRequest()
     top_k = body.top_k or get_settings().knowledge_top_k
-    cases = await evals.load_cases(db, evals.MAX_ANSWER_CASES if body.mode == "answer" else evals.MAX_CASES)
-    hits = await evals.search_all(db, cases, top_k, body.audience)
+    reader = reader_of(ctx)
+    cases = await evals.load_cases(db, reader, evals.MAX_ANSWER_CASES if body.mode == "answer" else evals.MAX_CASES)
+    hits = await evals.search_all(db, cases, top_k, body.audience, reader=reader)
     results = [
         EvalCaseResult(
             case_id=c.id,

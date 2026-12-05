@@ -1,4 +1,4 @@
-"""POST /knowledge/documents/upload: add a PDF, DOCX, XLSX, PPTX, HTML, TXT, MD, CSV or JSON file to the knowledge base (admins).
+"""POST /knowledge/documents/upload: add a PDF, DOCX, XLSX, PPTX, HTML, TXT, MD, CSV or JSON file to the knowledge base (knowledge.manage).
 
 The file is stored and indexed in the background: the response is 202 with status "uploaded".
 Poll GET /knowledge/documents until it is "ready" (or "failed", with the reason in `error`).
@@ -9,8 +9,9 @@ import json
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 
-from app.core.deps import DB, AdminCtx
+from app.core.deps import DB
 from app.features.knowledge import ingestion
+from app.features.knowledge.dependencies import KnowledgeManagerCtx
 from app.features.knowledge.models import Visibility
 from app.features.knowledge.schemas import KnowledgeDocumentOut
 
@@ -21,12 +22,12 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 @router.post("/documents/upload", response_model=KnowledgeDocumentOut, status_code=status.HTTP_202_ACCEPTED)
 async def upload_document(
-    ctx: AdminCtx,
+    ctx: KnowledgeManagerCtx,
     db: DB,
     file: UploadFile = File(...),
     title: str | None = Form(None),
     tags: str = Form("[]", description='JSON array, e.g. ["pricing"]'),
-    visibility: str = Form(Visibility.CUSTOMER_SAFE, description="internal, customer_safe or public"),
+    visibility: str = Form(Visibility.INTERNAL, description="internal (default), customer_safe or public"),
 ):
     if visibility not in Visibility.ALL:
         raise HTTPException(

@@ -119,11 +119,41 @@ document, so reprocessing doesn't pay again. Settings: `KNOWLEDGE_OCR_ENABLED` (
 
 ### Visibility
 
-Each document has a `visibility`: `internal` (staff only), `customer_safe` (the default: the AI may
-use it with customers) or `public` (may also be published as is). The customer-facing AI only
-searches `customer_safe` and `public` documents. Staff search everything; `GET
-/api/knowledge/search?audience=customer` shows what customers' AI would find. Change it, the
-title or the tags with `PATCH /api/knowledge/documents/{id}`; visibility applies at once.
+Each document has a `visibility`:
+
+- `internal`: staff only. **The default for new documents**, as in ShahAgent-BE, so nothing reaches
+  customers until someone chooses that ("Staff only" in the staff app).
+- `customer_safe`: the AI may use it when answering customers ("AI can use with customers").
+- `public`: accepted by the API for parity with ShahAgent-BE and a future publishing feature, but
+  today it behaves exactly like `customer_safe`. The staff app offers it only for documents that
+  already have it.
+
+The customer-facing AI only searches `customer_safe` and `public` documents. Staff search
+everything; `GET /api/knowledge/search?audience=customer` shows what customers' AI would find.
+Change it, the title or the tags with `PATCH /api/knowledge/documents/{id}`; visibility applies at
+once. Existing documents kept their visibility when the default changed (migration 0007).
+
+### Restricted documents
+
+An internal document can also be restricted to chosen **custom roles** and/or chosen **team
+members** (both optional), like restricted files in ShahAgent-BE:
+
+- `PUT /api/knowledge/documents/{id}/access` with `{"restricted": true, "role_ids": [...],
+  "user_ids": [...]}` (needs `knowledge.manage`); `{"restricted": false}` lifts it.
+  `GET .../access` shows the grants, `GET /api/knowledge/access-subjects` lists the roles and members
+  to choose from. In the staff app: "Restrict access" in a staff-only document's edit popover.
+- A restricted document is readable by its uploader, anyone with `knowledge.manage` (owners,
+  admins, custom roles carrying it) and the members granted access, by name or through an active
+  custom role. Restricted with no roles or members: uploader and knowledge managers only.
+- Everyone else doesn't see it anywhere: not in the list, search, retrieval-log results or
+  evaluation questions, and `GET .../access` answers 404.
+- Only internal documents can be restricted, and a restricted one can't be made customer-facing
+  (422), so the customer AI never searches one. Searches with no staff member behind them
+  (customers, background work) skip restricted documents.
+- Taking a role from a member, deactivating it or deleting it takes the access away at once.
+
+Grants live in one generic table (`access_grants`: resource type and id, role or user) in the roles
+module, so AI tools and modules can be restricted the same way later.
 
 ### Knowledge search
 
@@ -246,7 +276,8 @@ and other ingestion settings need a re-index per value, so they aren't tuned thi
 1. `POST /api/auth/register` creates a user and a workspace and returns a token plus workspace ids.
 2. Send `Authorization: Bearer <token>` and `X-Tenant-Id: <workspace id>` on every staff call.
 3. `POST /api/knowledge/documents/text` (or `/upload` for PDF, DOCX, XLSX, PPTX, HTML, TXT, MD, CSV
-   or JSON) adds knowledge, with an optional `visibility`. It answers 202 and indexes in the
+   or JSON) adds knowledge. Pass `visibility: customer_safe` for documents the AI may use with
+   customers; the default is `internal` (staff only). It answers 202 and indexes in the
    background; `GET /api/knowledge/documents` shows the status.
 4. `PATCH /api/ai/settings` sets the business prompt, assistant name, model, effort and monthly
    token limit. `GET /api/ai/usage` shows this month's token use.
@@ -286,6 +317,7 @@ app/
         list_contacts.py
         ...
     workspaces/           tenants, users, memberships, teammates
+    roles/                permission catalog, custom roles, access grants for restricted items
     auth/                 register, login
     conversations/        conversations, messages, staff inbox
     ai/                   agent loop, tools, settings, usage + budgets, run log

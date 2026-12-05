@@ -1,4 +1,4 @@
-"""PATCH /knowledge/settings: change the workspace's knowledge base options (admins).
+"""PATCH /knowledge/settings: change the workspace's knowledge base options (knowledge.manage).
 
 - `contextual_retrieval`: turning it on or off changes how every chunk is embedded, so all indexed
   documents with a stored file are queued for re-indexing (`queued_documents` says how many).
@@ -11,8 +11,9 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from app.core.deps import DB, AdminCtx
+from app.core.deps import DB
 from app.features.knowledge import context, ingestion, rerank
+from app.features.knowledge.dependencies import KnowledgeManagerCtx
 from app.features.knowledge.models import KnowledgeSettings
 from app.features.knowledge.schemas import KnowledgeSettingsOut
 
@@ -25,7 +26,7 @@ class KnowledgeSettingsUpdate(BaseModel):
 
 
 @router.patch("/settings", response_model=KnowledgeSettingsOut)
-async def update_knowledge_settings(body: KnowledgeSettingsUpdate, ctx: AdminCtx, db: DB):
+async def update_knowledge_settings(body: KnowledgeSettingsUpdate, ctx: KnowledgeManagerCtx, db: DB):
     settings = await db.get(KnowledgeSettings, ctx.tenant_id)
     if settings is None:
         settings = KnowledgeSettings(tenant_id=ctx.tenant_id)

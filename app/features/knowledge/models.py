@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, false, func
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -20,9 +20,11 @@ class DocumentStatus:
 class Visibility:
     """Who a document's answers may reach."""
 
-    INTERNAL = "internal"  # staff only: never shown to customers, not used by the customer AI
-    CUSTOMER_SAFE = "customer_safe"  # the AI may use it when answering customers (default)
-    PUBLIC = "public"  # may be published as is (help pages); also used by the AI
+    INTERNAL = "internal"  # staff only: never shown to customers, not used by the customer AI (default)
+    CUSTOMER_SAFE = "customer_safe"  # the AI may use it when answering customers
+    # Kept for parity with ShahAgent-BE and a future publishing feature. Today it behaves exactly
+    # like CUSTOMER_SAFE, so the staff app offers only the two choices above.
+    PUBLIC = "public"
 
     ALL = (INTERNAL, CUSTOMER_SAFE, PUBLIC)
     CUSTOMER_FACING = (CUSTOMER_SAFE, PUBLIC)
@@ -36,9 +38,10 @@ class KnowledgeDocument(TenantOwned, Base):
     source_filename: Mapped[str | None] = mapped_column(String(300), nullable=True)
     mime_type: Mapped[str] = mapped_column(String(100), default="text/plain")
     tags: Mapped[list] = mapped_column(JSON, default=list)
-    visibility: Mapped[str] = mapped_column(
-        String(20), default=Visibility.CUSTOMER_SAFE, server_default=Visibility.CUSTOMER_SAFE
-    )
+    visibility: Mapped[str] = mapped_column(String(20), default=Visibility.INTERNAL, server_default=Visibility.INTERNAL)
+    # Only for internal documents: readable by the uploader, knowledge managers and the roles and
+    # members granted access (roles.models.AccessGrant). Never searched for customers.
+    access_restricted: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     status: Mapped[str] = mapped_column(String(20), default=DocumentStatus.UPLOADED)
     # Why the last ingestion failed, or a warning when it succeeded only partly. Shown to staff.
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

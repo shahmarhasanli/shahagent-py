@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from app.config import get_settings
 from app.core.deps import DB, Ctx
 from app.features.knowledge import evals, service
+from app.features.knowledge.dependencies import reader_of
 
 router = APIRouter()
 
@@ -49,10 +50,11 @@ class TuneOut(BaseModel):
 @router.post("/evals/tune", response_model=TuneOut)
 async def tune_evals(ctx: Ctx, db: DB, body: TuneRequest | None = None):
     body = body or TuneRequest()
-    cases = await evals.load_cases(db)
+    reader = reader_of(ctx)
+    cases = await evals.load_cases(db, reader)
     if not cases:
         raise HTTPException(status.HTTP_409_CONFLICT, "Add evaluation questions first")
     try:
-        return await evals.tune(db, cases, body.top_k or get_settings().knowledge_top_k, body.audience)
+        return await evals.tune(db, cases, body.top_k or get_settings().knowledge_top_k, body.audience, reader)
     except evals.NoReranker:
         raise HTTPException(status.HTTP_409_CONFLICT, "Tuning needs the reranker (VOYAGE_API_KEY)") from None

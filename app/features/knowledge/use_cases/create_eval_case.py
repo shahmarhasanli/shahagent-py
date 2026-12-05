@@ -1,4 +1,4 @@
-"""POST /knowledge/evals: add an evaluation question (admins).
+"""POST /knowledge/evals: add an evaluation question (knowledge.manage).
 
 `expected_document_id` names the document that should answer it; leave it out for a question the
 knowledge base should not answer (search should come back empty, the AI should say it doesn't
@@ -11,7 +11,8 @@ instead of `question`: its first phrasing becomes the question.
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, model_validator
 
-from app.core.deps import DB, AdminCtx
+from app.core.deps import DB
+from app.features.knowledge.dependencies import KnowledgeManagerCtx
 from app.features.knowledge.models import KnowledgeDocument, KnowledgeEvalCase, KnowledgeRetrievalLog
 from app.features.knowledge.schemas import EvalCaseOut
 
@@ -32,7 +33,7 @@ class EvalCaseCreate(BaseModel):
 
 
 @router.post("/evals", response_model=EvalCaseOut, status_code=status.HTTP_201_CREATED)
-async def create_eval_case(body: EvalCaseCreate, ctx: AdminCtx, db: DB):
+async def create_eval_case(body: EvalCaseCreate, ctx: KnowledgeManagerCtx, db: DB):
     question = (body.question or "").strip()
     if not question:
         entry = await db.get(KnowledgeRetrievalLog, body.retrieval_log_id)

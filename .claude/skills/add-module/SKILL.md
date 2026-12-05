@@ -13,7 +13,8 @@ Read `.claude/rules/backend-slices.md` and `.claude/rules/frontend-slices.md` if
   (`KnowledgeBase` → keep the existing `knowledge`; new ones follow the BE name, e.g. `tasks`).
 - If porting, read the BE module's entities, `Cqrs/*` handlers and controller, and its doc in
   `../ShahAgent-BE/docs/` if there is one. List the use cases to port now and the ones to leave out.
-- Write that list to the user before coding when it has more than ~5 use cases or new tables.
+- When it has more than ~5 use cases or new tables, plan in plan mode (see the workspace
+  `CLAUDE.md`, "Planning") and get the plan approved before coding.
 
 ## 2. Backend
 

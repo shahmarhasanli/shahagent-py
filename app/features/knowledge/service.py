@@ -18,7 +18,9 @@ Without a reranker (no key, or it failed) candidates keep their fusion order, an
 below KNOWLEDGE_MIN_SIMILARITY are dropped instead. Without embeddings, search is keyword-only.
 
 `audience="customer"` limits results to documents customers may see (customer_safe and public).
-The customer-facing AI always searches that way; staff search everything and can test as a customer.
+The customer-facing AI always searches that way; staff search everything they may read and can
+test as a customer. Restricted internal documents are found only by readers allowed to read them
+(`readable`); with no reader, or for customers, they are never searched.
 
 Tenant filtering is automatic (app.core.tenancy) and applies to the vector query too, because it
 is an ordinary ORM select.
@@ -31,7 +33,7 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Literal
 
-from sqlalchemy import delete, func, literal_column, select, text, tuple_
+from sqlalchemy import ColumnElement, and_, delete, func, literal_column, or_, select, text, true, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -49,6 +51,8 @@ from app.features.knowledge.models import (
     RetrievalSource,
     Visibility,
 )
+from app.features.roles.models import ResourceType
+from app.features.roles.service import NOBODY, Reader, grant_exists
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +105,21 @@ class _Trace:
         return round((time.perf_counter() - self.started) * 1000)
 
 
+def readable(reader: Reader) -> ColumnElement[bool]:
+    """SQL: the reader may read the KnowledgeDocument row. Unrestricted documents are open to all
+    staff; a restricted one to its uploader, knowledge managers and those granted access."""
+    if reader.can_manage:
+        return true()
+    if reader.user_id is None:
+        return KnowledgeDocument.access_restricted.is_(False)
+    return or_(
+        KnowledgeDocument.access_restricted.is_(False),
+        # Never NULL, so `~readable(...)` is safe too: created_by is NULL for some documents.
+        and_(KnowledgeDocument.created_by.is_not(None), KnowledgeDocument.created_by == reader.user_id),
+        grant_exists(ResourceType.KNOWLEDGE_DOCUMENT, KnowledgeDocument.id, reader),
+    )
+
+
 def clean_queries(queries: str | list[str]) -> list[str]:
     """Trimmed, de-duplicated, at most KNOWLEDGE_MAX_QUERIES."""
     raw = [queries] if isinstance(queries, str) else list(queries)
@@ -121,12 +140,15 @@ async def search(
     source: str = RetrievalSource.STAFF,
     conversation_id: str | None = None,
     min_score: float | None = None,
+    reader: Reader = NOBODY,
 ) -> list[dict]:
     """Passages for one question asked in 1-3 phrasings. Commits `db` midway so no connection is
     held during the rerank call; don't call it with unsaved changes in the session.
 
     `min_score` overrides the reranker cut-off (the workspace's tuned value, else
-    KNOWLEDGE_RERANK_MIN_SCORE); evaluation tuning passes 0 to see every candidate's score."""
+    KNOWLEDGE_RERANK_MIN_SCORE); evaluation tuning passes 0 to see every candidate's score.
+
+    `reader`: who is searching, for restricted documents. The default finds none of them."""
     s = get_settings()
     queries = clean_queries(queries)
     if not queries:
@@ -147,7 +169,7 @@ async def search(
     if min_score is None and reranker is not None:
         min_score = await workspace_min_score(db, tenant_id)
     pool, neighbours = await _candidates(
-        db, queries, vectors, top_k, audience, use_similarity_cut=reranker is None, trace=trace
+        db, queries, vectors, top_k, audience, reader, use_similarity_cut=reranker is None, trace=trace
     )
     await db.commit()  # release the connection before calling the reranker
 
@@ -200,6 +222,7 @@ async def _candidates(
     vectors: list[list[float]] | None,
     top_k: int,
     audience: Audience,
+    reader: Reader,
     *,
     use_similarity_cut: bool,
     trace: _Trace,
@@ -212,7 +235,13 @@ async def _candidates(
         .where(KnowledgeDocument.status == "ready")
     )
     if audience == "customer":
-        ready = ready.where(KnowledgeDocument.visibility.in_(Visibility.CUSTOMER_FACING))
+        # Restricted documents are internal, so the visibility filter already drops them; the
+        # second condition keeps it that way if a restricted one ever slips through.
+        ready = ready.where(
+            KnowledgeDocument.visibility.in_(Visibility.CUSTOMER_FACING), KnowledgeDocument.access_restricted.is_(False)
+        )
+    else:
+        ready = ready.where(readable(reader))
 
     ranked_lists: list[list] = []
     keyword_count = 0

@@ -77,5 +77,9 @@ def patch(path: str, **kw) -> Any:
     return request("PATCH", path, **kw)
 
 
+def put(path: str, **kw) -> Any:
+    return request("PUT", path, **kw)
+
+
 def delete(path: str, **kw) -> Any:
     return request("DELETE", path, **kw)

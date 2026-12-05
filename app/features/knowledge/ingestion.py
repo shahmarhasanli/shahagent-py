@@ -46,6 +46,8 @@ from app.features.knowledge.models import (
     KnowledgeSettings,
     Visibility,
 )
+from app.features.roles import service as roles
+from app.features.roles.models import ResourceType
 
 log = logging.getLogger(__name__)
 
@@ -109,7 +111,7 @@ async def create_document(
     tags: list[str],
     source_filename: str | None,
     created_by: str | None,
-    visibility: str = Visibility.CUSTOMER_SAFE,
+    visibility: str = Visibility.INTERNAL,
 ) -> KnowledgeDocument:
     """Store the file and queue it for indexing. Raises ValueError for an unsupported file type."""
     parsing.ensure_supported(filename, mime_type)
@@ -287,6 +289,7 @@ async def delete_document(db: AsyncSession, document_id: str) -> bool:
         return False
     key = doc.storage_key
     await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.document_id == doc.id))
+    await roles.delete_grants(db, ResourceType.KNOWLEDGE_DOCUMENT, doc.id)
     await db.delete(doc)  # jobs go with it (ON DELETE CASCADE); a running job finds no document
     await db.commit()
     if key:

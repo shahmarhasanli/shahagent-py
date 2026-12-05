@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from app.config import get_settings
 from app.core.deps import DB, Ctx
 from app.features.knowledge import service as knowledge
+from app.features.knowledge.dependencies import reader_of
 
 router = APIRouter()
 
@@ -41,4 +42,4 @@ async def search(
 ):
     if len(q) > get_settings().knowledge_max_queries:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Too many phrasings (max 3)")
-    return await knowledge.search(db, q, top_k, audience=audience)
+    return await knowledge.search(db, q, top_k, audience=audience, reader=reader_of(ctx))

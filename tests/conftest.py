@@ -84,6 +84,30 @@ async def owner(client):
     return {"Authorization": f"Bearer {data['access_token']}", "X-Tenant-Id": tenant_id}
 
 
+@pytest.fixture
+def teammate(client, owner):
+    """Add a member to the owner's workspace and return their headers (and user id as "user_id")."""
+
+    async def add(name: str = "agent", role: str = "agent") -> dict:
+        email = f"{name}@example.com"
+        r = await client.post(
+            "/api/workspace/members",
+            headers=owner,
+            json={"email": email, "full_name": name.title(), "password": "password123", "role": role},
+        )
+        assert r.status_code == 201, r.text
+        login = (await client.post("/api/auth/login", json={"email": email, "password": "password123"})).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}", "X-Tenant-Id": owner["X-Tenant-Id"]}
+        return {**headers, "user_id": r.json()["user_id"]}
+
+    return add
+
+
+def headers_of(member: dict) -> dict:
+    """The HTTP headers of a `teammate` (without its user_id)."""
+    return {k: v for k, v in member.items() if k != "user_id"}
+
+
 # ---------- knowledge ingestion ----------
 
 
@@ -97,11 +121,14 @@ def ingest():
 
 @pytest.fixture
 def add_knowledge(client, owner, ingest):
-    """Add a text document and index it, for tests that just need searchable knowledge."""
+    """Add a text document the AI may use with customers and index it, for tests that just need
+    searchable knowledge. (New documents are staff-only unless a visibility is given.)"""
 
-    async def add(title: str, content: str, headers: dict | None = None) -> dict:
+    async def add(title: str, content: str, headers: dict | None = None, visibility: str = "customer_safe") -> dict:
         r = await client.post(
-            "/api/knowledge/documents/text", headers=headers or owner, json={"title": title, "content": content}
+            "/api/knowledge/documents/text",
+            headers=headers or owner,
+            json={"title": title, "content": content, "visibility": visibility},
         )
         assert r.status_code == 202, r.text
         await ingest()

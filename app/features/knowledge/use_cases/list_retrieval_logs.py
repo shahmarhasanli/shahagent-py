@@ -2,6 +2,8 @@
 
 Lets staff see what the AI searched for in a conversation and what it got back, so a wrong or
 missing answer can be traced to missing knowledge, a weak query or a strict relevance cut-off.
+
+Results from restricted documents the member may not read are left out of each entry.
 """
 
 from datetime import datetime
@@ -12,7 +14,9 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
 from app.core.deps import DB, Ctx
-from app.features.knowledge.models import KnowledgeRetrievalLog
+from app.features.knowledge.dependencies import reader_of
+from app.features.knowledge.models import KnowledgeDocument, KnowledgeRetrievalLog
+from app.features.knowledge.service import readable
 
 router = APIRouter()
 
@@ -47,4 +51,23 @@ async def list_retrieval_logs(
         query = query.where(KnowledgeRetrievalLog.source == source)
     if conversation_id:
         query = query.where(KnowledgeRetrievalLog.conversation_id == conversation_id)
-    return (await db.scalars(query)).all()
+    entries = (await db.scalars(query)).all()
+    ids = {r.get("document_id") for e in entries for r in e.results or []} - {None}
+    hidden: set[str] = set()
+    if ids:
+        hidden = set(
+            (
+                await db.scalars(
+                    select(KnowledgeDocument.id).where(KnowledgeDocument.id.in_(ids), ~readable(reader_of(ctx)))
+                )
+            ).all()
+        )
+    out = []
+    for entry in entries:
+        item = RetrievalLogOut.model_validate(entry)
+        if hidden:
+            kept = [r for r in item.results if r.get("document_id") not in hidden]
+            if len(kept) != len(item.results):
+                item = item.model_copy(update={"results": kept, "result_count": len(kept)})
+        out.append(item)
+    return out
