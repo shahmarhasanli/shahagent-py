@@ -24,6 +24,23 @@ def update_document(document_id: str, **changes) -> dict:
     return api.patch(f"/knowledge/documents/{document_id}", json=changes)
 
 
+def get_access(document_id: str) -> dict:
+    return api.get(f"/knowledge/documents/{document_id}/access")
+
+
+def set_access(document_id: str, restricted: bool, role_ids: list[str], user_ids: list[str]) -> dict:
+    body = {
+        "restricted": restricted,
+        "role_ids": role_ids if restricted else [],
+        "user_ids": user_ids if restricted else [],
+    }
+    return api.put(f"/knowledge/documents/{document_id}/access", json=body)
+
+
+def access_subjects() -> dict:
+    return api.get("/knowledge/access-subjects")
+
+
 def reprocess_document(document_id: str) -> dict:
     return api.post(f"/knowledge/documents/{document_id}/reprocess")
 

@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, false, func
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -39,6 +39,9 @@ class KnowledgeDocument(TenantOwned, Base):
     mime_type: Mapped[str] = mapped_column(String(100), default="text/plain")
     tags: Mapped[list] = mapped_column(JSON, default=list)
     visibility: Mapped[str] = mapped_column(String(20), default=Visibility.INTERNAL, server_default=Visibility.INTERNAL)
+    # Only for internal documents: readable by the uploader, knowledge managers and the roles and
+    # members granted access (roles.models.AccessGrant). Never searched for customers.
+    access_restricted: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     status: Mapped[str] = mapped_column(String(20), default=DocumentStatus.UPLOADED)
     # Why the last ingestion failed, or a warning when it succeeded only partly. Shown to staff.
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

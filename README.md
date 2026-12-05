@@ -133,6 +133,28 @@ everything; `GET /api/knowledge/search?audience=customer` shows what customers' 
 Change it, the title or the tags with `PATCH /api/knowledge/documents/{id}`; visibility applies at
 once. Existing documents kept their visibility when the default changed (migration 0007).
 
+### Restricted documents
+
+An internal document can also be restricted to chosen **custom roles** and/or chosen **team
+members** (both optional), like restricted files in ShahAgent-BE:
+
+- `PUT /api/knowledge/documents/{id}/access` with `{"restricted": true, "role_ids": [...],
+  "user_ids": [...]}` (needs `knowledge.manage`); `{"restricted": false}` lifts it.
+  `GET .../access` shows the grants, `GET /api/knowledge/access-subjects` lists the roles and members
+  to choose from. In the staff app: "Restrict access" in a staff-only document's edit popover.
+- A restricted document is readable by its uploader, anyone with `knowledge.manage` (owners,
+  admins, custom roles carrying it) and the members granted access, by name or through an active
+  custom role. Restricted with no roles or members: uploader and knowledge managers only.
+- Everyone else doesn't see it anywhere: not in the list, search, retrieval-log results or
+  evaluation questions, and `GET .../access` answers 404.
+- Only internal documents can be restricted, and a restricted one can't be made customer-facing
+  (422), so the customer AI never searches one. Searches with no staff member behind them
+  (customers, background work) skip restricted documents.
+- Taking a role from a member, deactivating it or deleting it takes the access away at once.
+
+Grants live in one generic table (`access_grants`: resource type and id, role or user) in the roles
+module, so AI tools and modules can be restricted the same way later.
+
 ### Knowledge search
 
 Search is hybrid: Postgres full-text search for keywords plus pgvector similarity over
@@ -295,6 +317,7 @@ app/
         list_contacts.py
         ...
     workspaces/           tenants, users, memberships, teammates
+    roles/                permission catalog, custom roles, access grants for restricted items
     auth/                 register, login
     conversations/        conversations, messages, staff inbox
     ai/                   agent loop, tools, settings, usage + budgets, run log

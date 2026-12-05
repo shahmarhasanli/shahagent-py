@@ -20,6 +20,8 @@ class KnowledgeDocumentOut(BaseModel):
     mime_type: str
     tags: list
     visibility: VisibilityValue = "customer_safe"
+    # Internal documents only: readable by the uploader, knowledge managers and those granted access.
+    access_restricted: bool = False
     # uploaded → processing → ready, or failed. New uploads start as "uploaded" and are indexed
     # in the background; poll GET /knowledge/documents until they are ready.
     status: str
@@ -52,3 +54,10 @@ class EvalCaseOut(BaseModel):
     expected_document_title: str | None = None
     expected_facts: list[str] = []
     created_at: datetime
+
+
+class DocumentAccessOut(BaseModel):
+    document_id: str
+    restricted: bool
+    role_ids: list[str] = []  # custom roles whose members may read it
+    user_ids: list[str] = []  # members who may read it

@@ -60,31 +60,68 @@ def _add_forms() -> None:
                 st.rerun()
 
 
-def _edit_popover(d: dict, column) -> None:
-    with column.popover(t("edit")), st.form(f"edit_{d['id']}"):
-        title = st.text_input(t("title"), value=d["title"])
-        tags = st.text_input(t("tags"), value=", ".join(d["tags"]), help=t("tags_help"))
-        visibility = _visibility_select(f"vis_{d['id']}", d.get("visibility", "internal"))
-        if st.form_submit_button(t("save"), type="primary"):
-            changes = {"title": title.strip() or d["title"], "tags": _tags(tags), "visibility": visibility}
-            if call(api.update_document, d["id"], **changes, success=t("saved")):
+def _edit_popover(d: dict, column, subjects: dict | None) -> None:
+    with column.popover(t("edit")):
+        with st.form(f"edit_{d['id']}"):
+            title = st.text_input(t("title"), value=d["title"])
+            tags = st.text_input(t("tags"), value=", ".join(d["tags"]), help=t("tags_help"))
+            visibility = _visibility_select(f"vis_{d['id']}", d.get("visibility", "internal"))
+            if d.get("access_restricted"):
+                st.caption(t("restricted_stays_internal"))
+            if st.form_submit_button(t("save"), type="primary"):
+                changes = {"title": title.strip() or d["title"], "tags": _tags(tags), "visibility": visibility}
+                if call(api.update_document, d["id"], **changes, success=t("saved")):
+                    st.rerun(scope="app")
+        if d.get("visibility", "internal") == "internal" and subjects is not None:
+            _access_form(d, subjects)
+
+
+def _access_form(d: dict, subjects: dict) -> None:
+    """Restrict a staff-only document to chosen roles and/or members (both optional)."""
+    current = {"role_ids": [], "user_ids": []}
+    if d.get("access_restricted"):  # unrestricted documents have no grants: skip the call
+        current = call(api.get_access, d["id"]) or current
+    roles = {r["id"]: r["name"] + ("" if r["is_active"] else f" ({t('inactive')})") for r in subjects["roles"]}
+    members = {m["user_id"]: f"{m['full_name']} · {m['email']}" for m in subjects["members"]}
+    with st.form(f"access_{d['id']}"):
+        st.markdown(f"**{t('access')}**")
+        restricted = st.toggle(
+            t("restrict_access"), value=d.get("access_restricted", False), help=t("restrict_access_help")
+        )
+        role_ids = st.multiselect(
+            t("access_roles"),
+            list(roles),
+            default=[r for r in current["role_ids"] if r in roles],
+            format_func=roles.get,
+            placeholder=t("access_nobody_else"),
+        )
+        user_ids = st.multiselect(
+            t("access_members"),
+            list(members),
+            default=[u for u in current["user_ids"] if u in members],
+            format_func=members.get,
+            placeholder=t("access_nobody_else"),
+        )
+        if st.form_submit_button(t("save_access")):
+            if call(api.set_access, d["id"], restricted, role_ids, user_ids, success=t("saved")):
                 st.rerun(scope="app")
 
 
-def _document_row(d: dict, admin: bool) -> None:
+def _document_row(d: dict, admin: bool, subjects: dict | None = None) -> None:
     c1, c2, c3, c4 = st.columns([6, 1, 1, 1], vertical_alignment="center")
     status = d["status"]
     visibility = d.get("visibility", "internal")
     c1.markdown(
         f"**{d['title']}** · :{STATUS_COLOR.get(status, 'gray')}[{t(f'doc_status_{status}')}]"
-        f" · :{VISIBILITY_COLOR[visibility]}-badge[{t(f'visibility_{visibility}')}]  \n"
+        f" · :{VISIBILITY_COLOR[visibility]}-badge[{t(f'visibility_{visibility}')}]"
+        f"{' · :orange-badge[🔒 ' + t('restricted') + ']' if d.get('access_restricted') else ''}  \n"
         f"{d['source_filename'] or d['mime_type']} · {d['char_count']:,} {t('chars')} · "
         f"{', '.join(d['tags']) or '—'} · {fmt_time(d['created_at'])}"
     )
     if d.get("error"):
         c1.caption(f"⚠️ {d['error']}")
     if admin:
-        _edit_popover(d, c2)
+        _edit_popover(d, c2, subjects)
     if admin and d.get("can_reprocess") and status not in PENDING:
         if c3.button(t("reprocess"), key=f"re_{d['id']}"):
             call(api.reprocess_document, d["id"], success=t("queued_for_indexing"))
@@ -103,8 +140,10 @@ def _document_list(admin: bool, docs: list[dict] | None = None, polling: bool = 
         st.caption(t("no_documents"))
     if polling:
         st.caption(t("indexing_hint"))
+    # Roles and members for the access editor, loaded once for every row.
+    subjects = call(api.access_subjects) if admin and docs else None
     for d in docs:
-        _document_row(d, admin)
+        _document_row(d, admin, subjects)
 
 
 def _documents(admin: bool) -> None:
