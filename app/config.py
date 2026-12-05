@@ -7,6 +7,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_parse_none_str="none")
 
     app_name: str = "ShahAgent"
+    # Logs: text (default) or json (one object per line), with request, workspace and run IDs.
+    log_format: str = "text"
+    log_level: str = "INFO"
     # PostgreSQL with the pgvector extension (docker compose up -d db starts one locally).
     database_url: str = "postgresql+asyncpg://shahagent:shahagent@localhost:5432/shahagent"
     # Apply Alembic migrations on startup. Turn off when a deploy step runs `alembic upgrade head`.

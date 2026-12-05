@@ -26,6 +26,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from sqlalchemy import update
 
 from app.config import get_settings
+from app.core import observability
 from app.core.events import broker
 from app.core.tenancy import tenant_session
 from app.db import new_id
@@ -402,6 +403,7 @@ async def _run_model(
     reply_text = ""
     started = time.perf_counter()
     try:
+        observability.run_id.set(run.id)  # on log lines of this run (and of the tasks it starts)
         system = llm.profile(ref.provider).system_message(p.system)
         out = await run_agent(
             agent_run, [system, *to_messages(p.messages)], checkpointer=checkpointer, thread_id=thread_id
@@ -580,6 +582,7 @@ async def decide_refund(
         )
         broker.publish(f"conv:{conversation_id}", "typing", {"active": True})
         started = time.perf_counter()
+        observability.run_id.set(run_id)
         try:
             decision = {"approve": approve, "note": note, "by": by_name}
             out = await resume_agent(agent_run, decision, checkpointer=checkpointer, thread_id=thread_id)
