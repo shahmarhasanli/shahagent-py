@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.tenancy import set_session_tenant
 from app.db import get_db
-from app.features.roles.service import effective_permissions, member_custom_roles
+from app.features.roles.service import agent_base_permissions, effective_permissions, member_custom_roles
 from app.features.workspaces.models import Membership, Role, Tenant, User
 from app.security import decode_token
 
@@ -72,11 +72,12 @@ async def get_tenant_context(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Workspace is suspended")
     set_session_tenant(db, tenant.id)
     custom = await member_custom_roles(db, user.id)
+    agent_base = await agent_base_permissions(db) if membership.role == Role.agent else None
     return TenantContext(
         tenant=tenant,
         user=user,
         role=membership.role,
-        permissions=effective_permissions(membership.role, [perms for _, perms in custom]),
+        permissions=effective_permissions(membership.role, [perms for _, perms in custom], agent_base),
         role_ids=frozenset(role_id for role_id, _ in custom),
     )
 
@@ -102,6 +103,7 @@ def require_permission(permission: str):
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Missing permission: " + permission)
         return ctx
 
+    checker.permission = permission  # lets tests find every route's permission
     return checker
 
 

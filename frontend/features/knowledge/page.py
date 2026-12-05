@@ -1,7 +1,7 @@
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, fmt_time, is_admin
+from core.ui import call, can, fmt_time
 from features.knowledge import api
 
 # Documents in these states are still being indexed in the background; the list refreshes itself.
@@ -433,7 +433,7 @@ def _evals(admin: bool, settings: dict | None) -> None:
 
 def render() -> None:
     st.title(t("knowledge"))
-    admin = is_admin()
+    admin = can("knowledge.manage")
     if admin:
         _add_forms()
     else:

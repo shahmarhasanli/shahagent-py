@@ -3,7 +3,8 @@
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from app.core.deps import DB, AdminCtx
+from app.core.deps import DB
+from app.features.ai.dependencies import AiManagerCtx
 from app.features.ai.schemas import AiSettingsOut
 from app.features.ai.service import get_ai_settings
 
@@ -20,7 +21,7 @@ class AiSettingsIn(BaseModel):
 
 
 @router.patch("/settings", response_model=AiSettingsOut)
-async def update_settings(body: AiSettingsIn, ctx: AdminCtx, db: DB):
+async def update_settings(body: AiSettingsIn, ctx: AiManagerCtx, db: DB):
     settings = await get_ai_settings(db, ctx.tenant_id)
     for key, value in body.model_dump(exclude_unset=True).items():
         setattr(settings, key, value)

@@ -10,6 +10,7 @@ import streamlit as st
 
 from core import api
 from core.i18n import LANGUAGES, t
+from core.ui import can
 from features import FEATURE_PACKAGES
 from features.auth import page as auth_page
 
@@ -45,7 +46,7 @@ def signed_in_pages() -> list:
     pages = []
     for name in FEATURE_PACKAGES:
         spec = getattr(importlib.import_module(f"features.{name}"), "PAGE", None)
-        if spec is None:
+        if spec is None or (spec.permission and not can(spec.permission)):
             continue
         page = importlib.import_module(f"features.{name}.page")
         pages.append(

@@ -1,7 +1,7 @@
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, fmt_time, is_admin
+from core.ui import call, can, fmt_time
 from features.ai import api
 
 EFFORTS = [None, "low", "medium", "high", "xhigh", "max"]
@@ -78,7 +78,7 @@ def render() -> None:
     settings = call(api.get_settings)
     if settings is None:
         return
-    admin = is_admin()
+    admin = can("ai.manage")
     if not admin:
         st.info(t("admin_only_edit"))
     _settings_form(settings, admin)

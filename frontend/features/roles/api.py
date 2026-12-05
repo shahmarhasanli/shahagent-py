@@ -21,6 +21,14 @@ def delete_role(role_id: str) -> None:
     api.delete(f"/roles/{role_id}")
 
 
+def get_agent_defaults() -> dict:
+    return api.get("/roles/base/agent")
+
+
+def set_agent_defaults(permissions: list[str] | None = None, reset: bool = False) -> dict:
+    return api.put("/roles/base/agent", json={"permissions": permissions or [], "reset": reset})
+
+
 def list_members() -> list[dict]:
     return api.get("/roles/members")
 

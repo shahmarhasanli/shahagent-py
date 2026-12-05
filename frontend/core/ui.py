@@ -1,15 +1,34 @@
 """Small UI helpers shared by feature pages."""
 
+import time
+
 import streamlit as st
 
 from core import api
 from core.i18n import t
 
+_PERMISSIONS_TTL = 30  # seconds; role changes reach the UI within this (the API checks every call)
 
-def is_admin() -> bool:
+
+def permissions() -> frozenset[str]:
+    """The signed-in member's permissions in the selected workspace (from GET /workspace).
+    Only decides what the UI shows: the API enforces them on every call."""
     ws_id = st.session_state.get("workspace_id")
-    role = next((w["role"] for w in st.session_state.get("workspaces", []) if w["id"] == ws_id), None)
-    return role in ("owner", "admin")
+    if not ws_id:
+        return frozenset()
+    cache = st.session_state.setdefault("permissions", {})
+    fetched_at, codes = cache.get(ws_id, (0.0, frozenset()))
+    if time.monotonic() - fetched_at > _PERMISSIONS_TTL:
+        try:
+            codes = frozenset(api.get("/workspace").get("permissions", []))
+        except api.ApiError:
+            codes = frozenset()
+        cache[ws_id] = (time.monotonic(), codes)
+    return codes
+
+
+def can(permission: str) -> bool:
+    return permission in permissions()
 
 
 def call(fn, *args, success: str | None = None, **kwargs):

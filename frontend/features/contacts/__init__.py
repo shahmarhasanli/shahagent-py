@@ -2,4 +2,4 @@
 
 from features import PageSpec
 
-PAGE = PageSpec(title_key="contacts", icon="👤", url_path="contacts")
+PAGE = PageSpec(title_key="contacts", icon="👤", url_path="contacts", permission="contacts.read")

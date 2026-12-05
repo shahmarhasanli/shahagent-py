@@ -13,8 +13,8 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
-from app.core.deps import DB, Ctx
-from app.features.knowledge.dependencies import reader_of
+from app.core.deps import DB
+from app.features.knowledge.dependencies import KnowledgeReaderCtx, reader_of
 from app.features.knowledge.models import KnowledgeDocument, KnowledgeRetrievalLog
 from app.features.knowledge.service import readable
 
@@ -40,7 +40,7 @@ class RetrievalLogOut(BaseModel):
 
 @router.get("/retrieval-logs", response_model=list[RetrievalLogOut])
 async def list_retrieval_logs(
-    ctx: Ctx,
+    ctx: KnowledgeReaderCtx,
     db: DB,
     source: Literal["staff_search", "ai"] | None = None,
     conversation_id: str | None = None,

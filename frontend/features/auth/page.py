@@ -4,7 +4,7 @@ from core import api as core_api
 from core.i18n import t
 from features.auth import api
 
-SESSION_KEYS = ("token", "user", "workspaces", "workspace_id", "selected_conversation")
+SESSION_KEYS = ("token", "user", "workspaces", "workspace_id", "selected_conversation", "permissions")
 
 
 def sign_out() -> None:

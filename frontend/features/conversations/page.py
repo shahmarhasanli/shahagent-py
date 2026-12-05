@@ -7,7 +7,7 @@ thread refresh with `st.fragment(run_every=...)`. Only the fragment reruns, not 
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, fmt_time
+from core.ui import call, can, fmt_time
 from features.conversations import api
 
 STATUSES = ["open", "pending_human", "closed"]
@@ -63,10 +63,13 @@ def thread(conv_id: str) -> None:
                     st.markdown(m["body"])
 
 
-def _header(conv: dict) -> None:
+def _header(conv: dict, replier: bool) -> None:
     conv_id = conv["id"]
     head, status_col, mute_col = st.columns([3, 2, 2], vertical_alignment="bottom")
     head.subheader(conv["title"] or t("untitled_conversation"))
+    if not replier:
+        status_col.caption(t(f"status_{conv['status']}"))
+        return
     new_status = status_col.selectbox(
         t("status"),
         STATUSES,
@@ -102,9 +105,9 @@ def _composer(conv_id: str) -> None:
                 st.rerun()
 
 
-def _ai_runs(conv_id: str) -> None:
+def _ai_runs(conv_id: str, replier: bool) -> None:
     with st.expander(t("ai_runs")):
-        if st.button(t("reply_with_ai_now")):
+        if replier and st.button(t("reply_with_ai_now")):
             with st.spinner(t("ai_thinking")):
                 if call(api.ai_reply_now, conv_id) is None:
                     st.caption(t("ai_no_reply"))
@@ -136,15 +139,17 @@ def _ai_runs(conv_id: str) -> None:
 def render() -> None:
     st.title(t("inbox"))
     left, right = st.columns([1, 3])
+    replier = can("conversations.reply")
     with left:
-        with st.popover(t("new_conversation"), use_container_width=True):
-            with st.form("new_conv", clear_on_submit=True):
-                title = st.text_input(t("title"))
-                if st.form_submit_button(t("create")):
-                    conv = call(api.create_conversation, title or None)
-                    if conv:
-                        _select(conv["id"])
-                        st.rerun()
+        if replier:
+            with st.popover(t("new_conversation"), use_container_width=True):
+                with st.form("new_conv", clear_on_submit=True):
+                    title = st.text_input(t("title"))
+                    if st.form_submit_button(t("create")):
+                        conv = call(api.create_conversation, title or None)
+                        if conv:
+                            _select(conv["id"])
+                            st.rerun()
         conversation_list()
     with right:
         conv_id = st.session_state.get("selected_conversation")
@@ -152,7 +157,8 @@ def render() -> None:
         if conv is None:
             st.info(t("pick_conversation"))
             return
-        _header(conv)
+        _header(conv, replier)
         thread(conv_id)
-        _composer(conv_id)
-        _ai_runs(conv_id)
+        if replier:
+            _composer(conv_id)
+        _ai_runs(conv_id, replier)

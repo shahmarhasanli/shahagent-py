@@ -1,7 +1,7 @@
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, fmt_time
+from core.ui import call, can, fmt_time
 from features.contacts import api
 
 
@@ -24,13 +24,15 @@ def _contact_fields(c: dict | None = None) -> dict:
 
 def render() -> None:
     st.title(t("contacts"))
+    manager = can("contacts.manage")
 
-    with st.expander(t("add_contact")):
-        with st.form("new_contact", clear_on_submit=True):
-            body = _contact_fields()
-            if st.form_submit_button(t("create"), type="primary"):
-                if call(api.create_contact, body, success=t("saved")):
-                    st.rerun()
+    if manager:
+        with st.expander(t("add_contact")):
+            with st.form("new_contact", clear_on_submit=True):
+                body = _contact_fields()
+                if st.form_submit_button(t("create"), type="primary"):
+                    if call(api.create_contact, body, success=t("saved")):
+                        st.rerun()
 
     q = st.text_input(t("search"), placeholder=t("contact_search_placeholder"))
     contacts = call(api.list_contacts, q or None) or []
@@ -53,6 +55,8 @@ def render() -> None:
         use_container_width=True,
     )
 
+    if not manager:
+        return
     st.subheader(t("edit_contact"))
     by_id = {c["id"]: c for c in contacts}
     cid = st.selectbox(t("contact"), list(by_id), format_func=lambda i: by_id[i]["name"] or by_id[i]["email"] or i)

@@ -2,7 +2,11 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.deps import requires
 from app.features.contacts.models import Contact
+
+ContactReaderCtx = requires("contacts.read")
+ContactManagerCtx = requires("contacts.manage")
 
 
 async def get_contact_or_404(db: AsyncSession, contact_id: str) -> Contact:

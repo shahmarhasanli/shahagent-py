@@ -12,6 +12,8 @@ class WorkspaceOut(BaseModel):
     name: str
     slug: str
     role: Role | None = None
+    # The caller's permissions here (base role + custom roles). Only on GET /workspace.
+    permissions: list[str] = []
 
 
 class MemberOut(BaseModel):

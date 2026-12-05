@@ -10,10 +10,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.deps import DB
+from app.core.deps import DB, requires
 from app.core.tenancy import SKIP_TENANT_FILTER, set_session_tenant
 from app.features.widget.models import WebchatSession, WebWidget
 from app.security import decode_token
+
+WidgetManagerCtx = requires("widgets.manage")
 
 
 def origin_allowed(widget: WebWidget, origin: str | None) -> bool:
