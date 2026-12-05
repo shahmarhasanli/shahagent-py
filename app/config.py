@@ -33,8 +33,12 @@ class Settings(BaseSettings):
     ai_max_tool_iterations: int = 8
     ai_history_messages: int = 40
     ai_refusal_fallback: bool = True
-    # The AI may file refund requests up to this amount; larger ones are escalated to a human.
+    # The AI may file refund requests up to this amount. Larger ones wait for a team member with
+    # refunds.approve (the run pauses), or with approvals off go straight to a human.
     ai_refund_auto_limit: float = 100.0
+    ai_refund_approvals: bool = True
+    # A refund approval not decided within this many hours goes to a human instead.
+    ai_approval_ttl_hours: int = 48
     # Failed identity checks allowed per conversation before the AI hands off to a human.
     ai_max_verification_attempts: int = 3
     # Per-workspace monthly cap (input + output tokens) when the workspace sets none. "none" in .env = no cap.

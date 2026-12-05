@@ -42,6 +42,7 @@ PERMISSIONS: dict[str, Permission] = {
         Permission("knowledge.manage"),  # add, edit, delete and restrict knowledge documents
         Permission("ai.draft"),  # draft replies with AI, acting as the member
         Permission("ai.manage"),  # AI settings and which roles may use which AI tools
+        Permission("refunds.approve"),  # approve or decline refunds above the AI's limit
         Permission("widgets.manage"),  # create and edit website chat widgets
         Permission("members.manage", assignable=False),  # add team members
         Permission("roles.manage", assignable=False),  # create roles, assign them, set agent defaults

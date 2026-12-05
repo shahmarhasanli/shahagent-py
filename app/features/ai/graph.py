@@ -4,7 +4,13 @@
                    ├─ model                (the provider paused a long turn; send it again)
                    ├─ refused → END        (the model declined; agent._save hands off to a human)
                    ├─ limit → END          (AI_MAX_TOOL_ITERATIONS model calls without an answer)
-                   └─ answer → END
+                   └─ answer ─┬─ END
+                              └─ approval ──→ model   (a refund above the AI limit: pause until staff
+                                                       decide, then tell the model the decision)
+
+The approval step calls LangGraph's `interrupt()` after the model has written its holding reply.
+The run is saved by the TenantCheckpointer (thread `run:<AiRun id>`) and resumed with
+`Command(resume=decision)` from POST /api/ai/runs/{id}/approval; an approved refund is filed then.
 
 Tools run through our `execute_tool`, never LangChain's ToolNode, so the pre-tool hooks (tool
 access, identity checks, refund limits) and structured errors apply to every call.
@@ -19,12 +25,14 @@ import operator
 from dataclasses import dataclass, field
 from typing import Annotated, TypedDict
 
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
+from langgraph.types import Command, interrupt
 
 from app.features.ai import llm
-from app.features.ai.tools import ToolContext, execute_tool
+from app.features.ai.tools import ToolContext, execute_tool, file_refund
 
 
 class AgentState(TypedDict, total=False):
@@ -34,6 +42,7 @@ class AgentState(TypedDict, total=False):
     reply: str
     status: str  # completed | refused | error
     error: str | None
+    approval: dict | None  # a refund waiting for staff (tools.refund_request shape)
 
 
 @dataclass
@@ -71,11 +80,34 @@ async def call_model(state: AgentState, runtime: Runtime[AgentRun]) -> AgentStat
 async def run_tools(state: AgentState, runtime: Runtime[AgentRun]) -> AgentState:
     last = state["messages"][-1]
     assert isinstance(last, AIMessage)
+    ctx = runtime.context.tools
     results: list[BaseMessage] = []
     for call in last.tool_calls:
-        text, is_error = await execute_tool(runtime.context.tools, call["name"], call["args"])
+        text, is_error = await execute_tool(ctx, call["name"], call["args"])
         results.append(ToolMessage(text, tool_call_id=call["id"], status="error" if is_error else "success"))
-    return {"messages": results}
+    update: AgentState = {"messages": results}
+    if ctx.pending_approval is not None:  # the refund_limit hook asked for staff approval
+        update["approval"], ctx.pending_approval = ctx.pending_approval, None
+    return update
+
+
+async def approval(state: AgentState, runtime: Runtime[AgentRun]) -> AgentState:
+    """Pause until staff decide; then file the refund if approved and tell the model."""
+    refund = state["approval"]
+    decision = interrupt({"kind": "refund", "refund": refund})  # resumed with {"approve", "note", "by"}
+    ctx = runtime.context.tools
+    what = f"the refund of {refund['amount']:.2f} {refund['currency']}"
+    if decision.get("approve"):
+        await file_refund(ctx, refund, approved_by=decision.get("by"))
+        ctx.log.append({"tool": "request_refund", "input": refund, "ok": True, "approved_by": decision.get("by")})
+        text = f"The team approved {what}, and it has been filed for processing."
+    else:
+        text = f"The team declined {what}. It was not filed."
+    if decision.get("note"):
+        text += f" Note from the team: {decision['note']}"
+    text += " Tell the customer in a short message. Don't promise a date."
+    message = HumanMessage(f"<staff_decision>\n{text}\n</staff_decision>")
+    return {"messages": [message], "approval": None, "calls": 0}  # the model gets a fresh round budget
 
 
 def answer(state: AgentState) -> AgentState:  # done, or cut off by max_tokens
@@ -103,6 +135,10 @@ def after_model(state: AgentState, runtime: Runtime[AgentRun]) -> str:
     return "tools" if finish == llm.TOOLS else "model"
 
 
+def after_answer(state: AgentState) -> str:
+    return "approval" if state.get("approval") else END
+
+
 def build() -> StateGraph:
     g = StateGraph(AgentState, context_schema=AgentRun)
     g.add_node("model", call_model)
@@ -110,22 +146,57 @@ def build() -> StateGraph:
     g.add_node("answer", answer)
     g.add_node("refused", refused)
     g.add_node("limit", limit)
+    g.add_node("approval", approval)
     g.add_edge(START, "model")
     g.add_conditional_edges("model", after_model, ["tools", "model", "answer", "refused", "limit"])
     g.add_edge("tools", "model")
-    for node in ("answer", "refused", "limit"):
+    g.add_conditional_edges("answer", after_answer, ["approval", END])
+    g.add_edge("approval", "model")
+    for node in ("refused", "limit"):
         g.add_edge(node, END)
     return g
 
 
-AGENT = build().compile()
+_GRAPH = build()
+AGENT = _GRAPH.compile()  # runs that never pause (drafts, evals)
 
 
-async def run_agent(run: AgentRun, messages: list[BaseMessage]) -> AgentState:
-    """Run the loop to the end. Raises what the model or a tool raised; `run.usage` keeps the
-    tokens used until then."""
-    # Each round is two steps (model, tools) plus the closing step; the graph stops itself at
+def _config(run: AgentRun, thread_id: str | None) -> dict:
+    # Each round is two steps (model, tools) plus the closing steps; the graph stops itself at
     # max_calls, so this limit is only a backstop.
-    return await AGENT.ainvoke(
-        {"messages": messages, "calls": 0}, context=run, config={"recursion_limit": 2 * run.max_calls + 5}
+    config: dict = {"recursion_limit": 2 * run.max_calls + 8}
+    if thread_id:
+        config["configurable"] = {"thread_id": thread_id}
+    return config
+
+
+async def run_agent(
+    run: AgentRun,
+    messages: list[BaseMessage],
+    *,
+    checkpointer: BaseCheckpointSaver | None = None,
+    thread_id: str | None = None,
+) -> AgentState:
+    """Run the loop until it ends or pauses ("__interrupt__" in the result; needs a checkpointer).
+    Raises what the model or a tool raised; `run.usage` keeps the tokens used until then."""
+    if checkpointer is None:
+        return await AGENT.ainvoke({"messages": messages, "calls": 0}, context=run, config=_config(run, None))
+    return await _GRAPH.compile(checkpointer=checkpointer).ainvoke(
+        {"messages": messages, "calls": 0},
+        context=run,
+        config=_config(run, thread_id),
+        durability="exit",  # one write when the run pauses or ends
+    )
+
+
+async def resume_agent(
+    run: AgentRun, decision: dict, *, checkpointer: BaseCheckpointSaver, thread_id: str
+) -> AgentState:
+    """Continue a paused run with the staff decision (the approval step resets the call count)."""
+    graph = _GRAPH.compile(checkpointer=checkpointer)
+    return await graph.ainvoke(
+        Command(resume=decision),
+        context=run,
+        config=_config(run, thread_id),
+        durability="exit",
     )

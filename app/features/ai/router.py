@@ -7,6 +7,7 @@ and by other modules that trigger replies, so they stay at module level.
 from fastapi import APIRouter
 
 from app.features.ai.use_cases import (
+    decide_approval,
     draft_reply,
     get_settings,
     get_usage,
@@ -28,5 +29,6 @@ for use_case in (
     draft_reply,
     list_tools,
     set_tool_access,
+    decide_approval,
 ):
     router.include_router(use_case.router, prefix=PREFIX)

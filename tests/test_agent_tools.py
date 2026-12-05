@@ -90,7 +90,12 @@ async def test_refund_blocked_until_customer_verified(client, owner, fake_claude
     assert run["tool_calls"][0]["error_category"] == "permission"
 
 
-async def test_refund_over_limit_is_escalated_with_summary(client, owner, fake_claude):
+async def test_refund_over_limit_is_escalated_with_summary_when_approvals_are_off(
+    client, owner, fake_claude, monkeypatch
+):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "ai_refund_approvals", False)  # see test_refund_approval.py
     _, conv = await _start(client, owner, body="Refund 500 AZN for the surgery please")
     fake = fake_claude(
         response([tool_block("v", "verify_customer", {"email": EMAIL, "phone": PHONE})], stop_reason="tool_use"),
