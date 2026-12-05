@@ -148,16 +148,37 @@ class Reader:
 NOBODY = Reader()  # customers and background work: unrestricted items only
 
 
-def grant_exists(resource_type: str, resource_id: ColumnElement, reader: Reader) -> ColumnElement[bool]:
-    """SQL: a grant opens the item `resource_id` to the reader (by user or by one of their roles).
-    Tenant filtering applies to the subquery like to any ORM select."""
+def _granted_to(reader: Reader) -> ColumnElement[bool]:
+    """SQL on AccessGrant: the grant names the reader or one of their (active) custom roles."""
     subject = and_(AccessGrant.subject_type == SubjectType.USER, AccessGrant.subject_id == reader.user_id)
     if reader.role_ids:
         subject = or_(
             subject,
             and_(AccessGrant.subject_type == SubjectType.ROLE, AccessGrant.subject_id.in_(sorted(reader.role_ids))),
         )
-    return exists().where(AccessGrant.resource_type == resource_type, AccessGrant.resource_id == resource_id, subject)
+    return subject
+
+
+def grant_exists(resource_type: str, resource_id: ColumnElement, reader: Reader) -> ColumnElement[bool]:
+    """SQL: a grant opens the item `resource_id` to the reader (by user or by one of their roles).
+    Tenant filtering applies to the subquery like to any ORM select."""
+    return exists().where(
+        AccessGrant.resource_type == resource_type, AccessGrant.resource_id == resource_id, _granted_to(reader)
+    )
+
+
+async def granted_ids(db: AsyncSession, resource_type: str, resource_ids: list[str], reader: Reader) -> set[str]:
+    """Which of `resource_ids` a grant opens to the reader."""
+    if not resource_ids or reader.user_id is None:
+        return set()
+    rows = await db.scalars(
+        select(AccessGrant.resource_id).where(
+            AccessGrant.resource_type == resource_type,
+            AccessGrant.resource_id.in_(resource_ids),
+            _granted_to(reader),
+        )
+    )
+    return set(rows.all())
 
 
 async def grants_for(db: AsyncSession, resource_type: str, resource_id: str) -> tuple[list[str], list[str]]:

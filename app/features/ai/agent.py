@@ -23,7 +23,7 @@ from app.core.events import broker
 from app.core.tenancy import tenant_session
 from app.features.ai.models import AiRun, RunPurpose
 from app.features.ai.service import get_ai_settings, monthly_usage
-from app.features.ai.tools import Actor, ToolContext, execute_tool, tools_for
+from app.features.ai.tools import Actor, ToolContext, blocked_by_rules, execute_tool, tools_for
 from app.features.conversations.models import Message, SenderType
 from app.features.conversations.service import add_message, get_conversation, recent_messages
 from app.features.knowledge.models import RetrievalSource
@@ -318,7 +318,8 @@ async def draft_reply(
             messages=[{"role": "user", "content": prompt}],
             contact_id=conversation.contact_id,
         )
-    run, text, ctx = await _run_claude(tenant_id, conversation_id, prepared, actor=actor)
+        blocked = await blocked_by_rules(db, actor)
+    run, text, ctx = await _run_claude(tenant_id, conversation_id, prepared, actor=actor, blocked=blocked)
     run.purpose = RunPurpose.DRAFT
     run.acting_user_id = actor.user_id
     async with tenant_session(tenant_id) as db:
@@ -336,10 +337,12 @@ async def _run_claude(
     tool_names: tuple[str, ...] | None = None,
     search_source: str = RetrievalSource.AI,
     actor: Actor | None = None,
+    blocked: frozenset[str] = frozenset(),
 ) -> tuple[AiRun, str, ToolContext]:
-    """`actor`: the staff member a staff run acts for; None for customer runs."""
+    """`actor`: the staff member a staff run acts for; None for customer runs. `blocked`: tools the
+    workspace's rules keep from that member."""
     s = get_settings()
-    offered = tools_for(actor, tool_names)
+    offered = tools_for(actor, tool_names, blocked)
     ctx = ToolContext(
         tenant_id=tenant_id,
         conversation_id=conversation_id,

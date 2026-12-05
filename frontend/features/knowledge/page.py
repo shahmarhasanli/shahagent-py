@@ -1,7 +1,7 @@
 import streamlit as st
 
 from core.i18n import t
-from core.ui import call, can, fmt_time
+from core.ui import access_form, call, can, fmt_time
 from features.knowledge import api
 
 # Documents in these states are still being indexed in the background; the list refreshes itself.
@@ -81,30 +81,18 @@ def _access_form(d: dict, subjects: dict) -> None:
     current = {"role_ids": [], "user_ids": []}
     if d.get("access_restricted"):  # unrestricted documents have no grants: skip the call
         current = call(api.get_access, d["id"]) or current
-    roles = {r["id"]: r["name"] + ("" if r["is_active"] else f" ({t('inactive')})") for r in subjects["roles"]}
-    members = {m["user_id"]: f"{m['full_name']} · {m['email']}" for m in subjects["members"]}
-    with st.form(f"access_{d['id']}"):
-        st.markdown(f"**{t('access')}**")
-        restricted = st.toggle(
-            t("restrict_access"), value=d.get("access_restricted", False), help=t("restrict_access_help")
-        )
-        role_ids = st.multiselect(
-            t("access_roles"),
-            list(roles),
-            default=[r for r in current["role_ids"] if r in roles],
-            format_func=roles.get,
-            placeholder=t("access_nobody_else"),
-        )
-        user_ids = st.multiselect(
-            t("access_members"),
-            list(members),
-            default=[u for u in current["user_ids"] if u in members],
-            format_func=members.get,
-            placeholder=t("access_nobody_else"),
-        )
-        if st.form_submit_button(t("save_access")):
-            if call(api.set_access, d["id"], restricted, role_ids, user_ids, success=t("saved")):
-                st.rerun(scope="app")
+    saved = access_form(
+        f"access_{d['id']}",
+        subjects,
+        restricted=d.get("access_restricted", False),
+        role_ids=current["role_ids"],
+        user_ids=current["user_ids"],
+        title=t("access"),
+        toggle_label=t("restrict_access"),
+        toggle_help=t("restrict_access_help"),
+    )
+    if saved and call(api.set_access, d["id"], *saved, success=t("saved")):
+        st.rerun(scope="app")
 
 
 def _document_row(d: dict, admin: bool, subjects: dict | None = None) -> None:

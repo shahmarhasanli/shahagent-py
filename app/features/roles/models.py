@@ -51,6 +51,7 @@ class ResourceType:
     """Kinds of items an access grant can open up. AI tools and modules come later."""
 
     KNOWLEDGE_DOCUMENT = "knowledge_document"
+    AI_TOOL = "ai_tool"  # resource_id is the tool's name
 
 
 class SubjectType:

@@ -36,12 +36,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.tenancy import tenant_session
+from app.features.ai.models import AiToolRule
 from app.features.contacts.models import Contact
 from app.features.conversations.models import Conversation, ConversationStatus, Message, SenderType
 from app.features.conversations.service import add_message
 from app.features.knowledge import service as knowledge
 from app.features.knowledge.models import RetrievalSource
-from app.features.roles.service import Reader
+from app.features.roles.models import ResourceType
+from app.features.roles.service import Reader, granted_ids
 
 logger = logging.getLogger(__name__)
 
@@ -664,10 +666,28 @@ async def _run_handler(tool: Tool, ctx: ToolContext, args: dict) -> str:
         ) from e
 
 
-def tools_for(actor: Actor | None, names: tuple[str, ...] | None = None) -> list[Tool]:
+def tools_for(
+    actor: Actor | None, names: tuple[str, ...] | None = None, blocked: frozenset[str] = frozenset()
+) -> list[Tool]:
     """The tools a run may use: customer tools, or the staff tools the member holds the permissions
-    for. `names` narrows it further (evaluations use the knowledge tool only)."""
-    return [t for t in TOOLS.values() if t.usable_by(actor) and (names is None or t.name in names)]
+    for, minus `blocked` (the workspace's tool rules). `names` narrows it further (evaluations use
+    the knowledge tool only)."""
+    return [
+        t for t in TOOLS.values() if t.usable_by(actor) and t.name not in blocked and (names is None or t.name in names)
+    ]
+
+
+async def blocked_by_rules(db: AsyncSession, actor: Actor) -> frozenset[str]:
+    """Staff tools the workspace restricted and didn't open to this member (by name or through an
+    active custom role). Holders of ai.manage are never blocked. Customer runs have no member, so
+    rules don't apply to them."""
+    if "ai.manage" in actor.permissions:
+        return frozenset()
+    restricted = list((await db.scalars(select(AiToolRule.tool_name).where(AiToolRule.restricted.is_(True)))).all())
+    if not restricted:
+        return frozenset()
+    reader = Reader(user_id=actor.user_id, role_ids=actor.role_ids)
+    return frozenset(restricted) - await granted_ids(db, ResourceType.AI_TOOL, restricted, reader)
 
 
 async def execute_tool(ctx: ToolContext, name: str, args: object) -> tuple[str, bool]:

@@ -2,6 +2,11 @@
 
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
+        "access_roles": "Roles",
+        "access_members": "Team members",
+        "access_nobody_else": "Nobody else",
+        "save_access": "Save access",
+        "inactive": "inactive",
         "language": "Language",
         "workspace": "Workspace",
         "logout": "Log out",
@@ -35,6 +40,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "role_agent": "Agent",
     },
     "az": {
+        "access_roles": "Rollar",
+        "access_members": "Komanda üzvləri",
+        "access_nobody_else": "Başqa heç kim",
+        "save_access": "Girişi yadda saxla",
+        "inactive": "deaktiv",
         "language": "Dil",
         "workspace": "İş sahəsi",
         "logout": "Çıxış",

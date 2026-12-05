@@ -67,6 +67,20 @@ class AiRun(TenantOwned, Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class AiToolRule(TenantOwned, Base):
+    """A workspace's access rule for one AI tool in staff runs. No row, or `restricted` false: every
+    member with the tool's permissions may use it. Restricted: only `ai.manage` holders and the
+    roles and members granted access (roles.models.AccessGrant, resource type ai_tool)."""
+
+    __tablename__ = "ai_tool_rules"
+    __table_args__ = (UniqueConstraint("tenant_id", "tool_name", name="uq_ai_tool_rules_tenant_tool"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    tool_name: Mapped[str] = mapped_column(String(64))
+    restricted: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class AiProviderUsage(TenantOwned, Base):
     """Daily totals of embedding and reranking tokens (Voyage), one row per day, purpose and model.
 

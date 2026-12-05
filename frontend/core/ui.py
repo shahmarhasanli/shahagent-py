@@ -31,6 +31,44 @@ def can(permission: str) -> bool:
     return permission in permissions()
 
 
+def access_form(
+    key: str,
+    subjects: dict,
+    *,
+    restricted: bool,
+    role_ids: list[str],
+    user_ids: list[str],
+    title: str,
+    toggle_label: str,
+    toggle_help: str,
+) -> tuple[bool, list[str], list[str]] | None:
+    """Restrict something (a document, an AI tool) to chosen roles and/or members, both optional.
+    `subjects`: {"roles": [{id, name, is_active}], "members": [{user_id, full_name, email}]}.
+    Returns (restricted, role ids, user ids) when saved."""
+    roles = {r["id"]: r["name"] + ("" if r["is_active"] else f" ({t('inactive')})") for r in subjects["roles"]}
+    members = {m["user_id"]: f"{m['full_name']} · {m['email']}" for m in subjects["members"]}
+    with st.form(key):
+        st.markdown(f"**{title}**")
+        on = st.toggle(toggle_label, value=restricted, help=toggle_help)
+        chosen_roles = st.multiselect(
+            t("access_roles"),
+            list(roles),
+            default=[r for r in role_ids if r in roles],
+            format_func=roles.get,
+            placeholder=t("access_nobody_else"),
+        )
+        chosen_users = st.multiselect(
+            t("access_members"),
+            list(members),
+            default=[u for u in user_ids if u in members],
+            format_func=members.get,
+            placeholder=t("access_nobody_else"),
+        )
+        if st.form_submit_button(t("save_access")):
+            return on, chosen_roles, chosen_users
+    return None
+
+
 def call(fn, *args, success: str | None = None, **kwargs):
     """Run an API call, show its error inline, and return the result (or None on error)."""
     try:
