@@ -29,19 +29,32 @@ def _calls(dependant) -> list:
     return out
 
 
+def _api_routes(routes, prefix: str = ""):
+    """(full path, APIRoute) for every route, including those of included routers. Recent FastAPI
+    keeps included routers as wrappers in `app.routes`, with their prefix on the wrapper."""
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield prefix + route.path, route
+        elif hasattr(route, "original_router"):
+            yield from _api_routes(route.original_router.routes, prefix + route.include_context.prefix)
+
+
+def _staff_routes() -> list[tuple[str, APIRoute]]:
+    return [(path, r) for path, r in _api_routes(app.routes) if get_tenant_context in _calls(r.dependant)]
+
+
 def test_every_staff_endpoint_needs_a_permission():
+    staff = _staff_routes()
+    assert len(staff) > 40  # the walk really reaches the feature routers
     unguarded = []
-    for route in app.routes:
-        if not isinstance(route, APIRoute):
-            continue
-        calls = _calls(route.dependant)
-        if get_tenant_context not in calls:
-            continue  # public (widget, auth) or not workspace-scoped
-        guarded = any(getattr(c, "permission", None) in PERMISSIONS for c in calls)
+    for path, route in staff:
+        guarded = any(getattr(c, "permission", None) in PERMISSIONS for c in _calls(route.dependant))
         for method in route.methods:
-            if not guarded and (method, route.path) not in OPEN_TO_EVERY_MEMBER:
-                unguarded.append(f"{method} {route.path}")
+            if not guarded and (method, path) not in OPEN_TO_EVERY_MEMBER:
+                unguarded.append(f"{method} {path}")
     assert not unguarded, f"staff endpoints without a permission: {unguarded}"
+    opened = {(m, p) for p, r in staff for m in r.methods}
+    assert OPEN_TO_EVERY_MEMBER <= opened, f"stale entries: {OPEN_TO_EVERY_MEMBER - opened}"
 
 
 async def test_agents_keep_what_they_could_do_before(client, owner, teammate):
