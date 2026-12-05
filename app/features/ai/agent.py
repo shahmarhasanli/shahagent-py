@@ -3,7 +3,7 @@
 Port of the .NET AiConversationResponder, simplified. Flow per inbound customer message:
   1. prepare (short DB session): skip if AI is off/muted, the latest customer turn is already
      answered, or the monthly token budget is spent; otherwise snapshot what the prompt needs
-  2. tool loop against the Messages API, holding no DB session (tools open their own)
+  2. tool loop against the model (app/features/ai/llm.py), holding no DB session (tools open their own)
   3. save (short DB session): record the AiRun; post the reply unless staff took over meanwhile
 
 `draft_reply` is the staff side: it writes a reply for a team member to edit and send, acting as
@@ -16,11 +16,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-import anthropic
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
 from app.config import get_settings
 from app.core.events import broker
 from app.core.tenancy import tenant_session
+from app.features.ai import llm
 from app.features.ai.models import AiRun, RunPurpose
 from app.features.ai.service import get_ai_settings, monthly_usage
 from app.features.ai.tools import Actor, ToolContext, blocked_by_rules, execute_tool, tools_for
@@ -30,8 +31,6 @@ from app.features.knowledge.models import RetrievalSource
 from app.features.workspaces.models import Tenant
 
 log = logging.getLogger(__name__)
-
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 BASE_SYSTEM_PROMPT = """\
 You are {assistant_name}, the customer-facing assistant for {business_name}. You chat with \
@@ -87,26 +86,16 @@ class NothingToDraft(Exception):
 # Per-process lock so one conversation never gets two concurrent replies.
 # With several workers, replace with a Redis lock (see README).
 _locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-_client: anthropic.AsyncAnthropic | None = None
-
-
-def get_client() -> anthropic.AsyncAnthropic:
-    global _client
-    if _client is None:
-        key = get_settings().anthropic_api_key
-        # With no key in settings, the SDK resolves credentials itself (env vars, `ant auth login` profile).
-        _client = anthropic.AsyncAnthropic(api_key=key) if key else anthropic.AsyncAnthropic()
-    return _client
 
 
 @dataclass
 class Prepared:
-    """Everything the Claude loop needs, copied out of the DB so no session stays open."""
+    """Everything the model loop needs, copied out of the DB so no session stays open."""
 
-    model: str
+    model: str  # "provider:model" or a bare model id for AI_PROVIDER
     effort: str
-    system: list[dict]
-    messages: list[dict]
+    system: list[str]  # stable part first, so it caches
+    messages: list[dict]  # {"role": "user" | "assistant", "content": str}
     contact_id: str | None
 
 
@@ -118,7 +107,7 @@ def build_system_prompt(
     contact_details: dict,
     memory: str | None,
     instruction_override: str | None,
-) -> list[dict]:
+) -> list[str]:
     """Stable part first (cache-friendly), then per-conversation context."""
     stable = BASE_SYSTEM_PROMPT.format(assistant_name=assistant_name, business_name=business_name)
     if business_prompt.strip():
@@ -133,7 +122,7 @@ def build_system_prompt(
         context_lines.append("Facts you saved earlier in this conversation:\n" + memory)
     if instruction_override:
         context_lines.append("Extra instructions for this conversation:\n" + instruction_override)
-    return [{"type": "text", "text": stable}, {"type": "text", "text": "\n".join(context_lines)}]
+    return [stable, "\n".join(context_lines)]
 
 
 def history_to_messages(history: list[Message]) -> list[dict]:
@@ -159,15 +148,11 @@ def history_to_messages(history: list[Message]) -> list[dict]:
     return turns
 
 
-def _text_of(content) -> str:
-    return "\n".join(b.text for b in content if getattr(b, "type", None) == "text").strip()
-
-
 def _new_run(tenant_id: str, conversation_id: str | None, model: str, status: str, error: str | None = None) -> AiRun:
     return AiRun(
         tenant_id=tenant_id,
         conversation_id=conversation_id,
-        model=model,
+        model=llm.ModelRef.parse(model).model,
         status=status,
         error=error,
         input_tokens=0,
@@ -185,7 +170,7 @@ async def respond(tenant_id: str, conversation_id: str) -> Message | None:
             if prepared is None:
                 return None
             broker.publish(f"conv:{conversation_id}", "typing", {"active": True})
-            run, reply_text, ctx = await _run_claude(tenant_id, conversation_id, prepared)
+            run, reply_text, ctx = await _run_model(tenant_id, conversation_id, prepared)
             return await _save(tenant_id, conversation_id, run, reply_text, ctx)
         finally:
             broker.publish(f"conv:{conversation_id}", "typing", {"active": False})
@@ -269,7 +254,7 @@ async def answer_question(tenant_id: str, question: str) -> tuple[str, AiRun]:
             messages=[{"role": "user", "content": question}],
             contact_id=None,
         )
-    run, text, _ = await _run_claude(
+    run, text, _ = await _run_model(
         tenant_id, None, prepared, tool_names=("search_knowledge_base",), search_source=RetrievalSource.EVAL
     )
     run.purpose = RunPurpose.KNOWLEDGE_EVAL
@@ -314,12 +299,12 @@ async def draft_reply(
         prepared = Prepared(
             model=ai.model or s.ai_model,
             effort=ai.effort or s.ai_effort,
-            system=[{"type": "text", "text": stable}],
+            system=[stable],
             messages=[{"role": "user", "content": prompt}],
             contact_id=conversation.contact_id,
         )
         blocked = await blocked_by_rules(db, actor)
-    run, text, ctx = await _run_claude(tenant_id, conversation_id, prepared, actor=actor, blocked=blocked)
+    run, text, ctx = await _run_model(tenant_id, conversation_id, prepared, actor=actor, blocked=blocked)
     run.purpose = RunPurpose.DRAFT
     run.acting_user_id = actor.user_id
     async with tenant_session(tenant_id) as db:
@@ -329,7 +314,11 @@ async def draft_reply(
     return text, run, ctx.sources
 
 
-async def _run_claude(
+def to_messages(turns: list[dict]) -> list[BaseMessage]:
+    return [HumanMessage(t["content"]) if t["role"] == "user" else AIMessage(t["content"]) for t in turns]
+
+
+async def _run_model(
     tenant_id: str,
     conversation_id: str | None,
     p: Prepared,
@@ -353,61 +342,48 @@ async def _run_claude(
     )
     tools = [t.definition() for t in offered]
     run = _new_run(tenant_id, conversation_id, p.model, "running")
-    messages = p.messages
-    extra: dict = {"betas": [FALLBACK_BETA], "fallbacks": "default"} if s.ai_refusal_fallback else {}
+    ref = llm.ModelRef.parse(p.model)
     reply_text = ""
+    usage = llm.TokenUsage()
     try:
+        messages: list[BaseMessage] = [llm.profile(ref.provider).system_message(p.system), *to_messages(p.messages)]
         for _ in range(s.ai_max_tool_iterations):
-            response = await get_client().beta.messages.create(
-                model=p.model,
+            reply = await llm.complete(
+                ref,
+                messages,
                 max_tokens=s.ai_max_tokens,
-                system=p.system,
-                messages=messages,
+                effort=p.effort,
                 tools=tools,
-                output_config={"effort": p.effort},
-                cache_control={"type": "ephemeral"},
-                **extra,
+                cache=True,
+                refusal_fallback=s.ai_refusal_fallback,
             )
-            usage = response.usage
-            run.input_tokens += usage.input_tokens or 0
-            run.output_tokens += usage.output_tokens or 0
-            run.cache_read_tokens += getattr(usage, "cache_read_input_tokens", 0) or 0
-
-            if response.stop_reason == "refusal":
-                details = getattr(response, "stop_details", None)
-                run.status = "refused"
-                run.error = getattr(details, "explanation", None) or "Model declined to answer"
+            usage += reply.usage
+            if reply.finish == llm.REFUSED:
+                run.status, run.error = "refused", reply.refusal or "Model declined to answer"
                 break
-            if response.stop_reason == "pause_turn":
-                messages.append({"role": "assistant", "content": response.content})
+            if reply.finish == llm.PAUSED:
+                messages.append(reply.message)
                 continue
-            tool_uses = [b for b in response.content if b.type == "tool_use"]
-            if response.stop_reason == "tool_use" and tool_uses:
-                messages.append({"role": "assistant", "content": response.content})
-                results = []
-                for block in tool_uses:
-                    text, is_error = await execute_tool(ctx, block.name, block.input)
-                    result = {"type": "tool_result", "tool_use_id": block.id, "content": text}
-                    if is_error:
-                        result["is_error"] = True
-                    results.append(result)
-                messages.append({"role": "user", "content": results})
+            if reply.finish == llm.TOOLS and reply.message.tool_calls:
+                messages.append(reply.message)
+                for call in reply.message.tool_calls:
+                    text, is_error = await execute_tool(ctx, call["name"], call["args"])
+                    messages.append(
+                        ToolMessage(text, tool_call_id=call["id"], status="error" if is_error else "success")
+                    )
                 continue
-            # end_turn / max_tokens / stop_sequence
-            reply_text = _text_of(response.content)
+            reply_text = reply.text  # done / truncated
             run.status = "completed"
             break
         else:
             run.status, run.error = "error", "Tool iteration limit reached"
-    except anthropic.APIStatusError as e:
-        log.warning("Claude API error for conversation %s: %s", conversation_id, e)
-        run.status, run.error = "error", f"{e.status_code}: {e.message}"
-    except anthropic.APIConnectionError as e:
-        log.warning("Claude connection error for conversation %s: %s", conversation_id, e)
-        run.status, run.error = "error", "Could not reach the Claude API"
-    except Exception as e:  # e.g. missing credentials (TypeError from the SDK), tool bugs
-        log.exception("AI run failed for conversation %s", conversation_id)
-        run.status, run.error = "error", f"{type(e).__name__}: {e}"
+    except Exception as e:  # provider errors, missing credentials, tool bugs
+        if llm.is_model_error(e):
+            log.warning("Model error for conversation %s: %s", conversation_id, e)
+        else:
+            log.exception("AI run failed for conversation %s", conversation_id)
+        run.status, run.error = "error", llm.describe(e)
+    run.input_tokens, run.output_tokens, run.cache_read_tokens = usage.input, usage.output, usage.cache_read
     run.tool_calls = ctx.log
     return run, reply_text, ctx
 

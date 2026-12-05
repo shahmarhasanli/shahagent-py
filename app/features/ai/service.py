@@ -65,10 +65,11 @@ async def monthly_usage(db: AsyncSession, settings: TenantAiSettings) -> Usage:
 
 
 def claude_client():
-    """The shared Anthropic client (tests replace it through agent.get_client)."""
-    from app.features.ai import agent  # agent imports this module
+    """The shared Anthropic SDK client, for what LangChain doesn't cover (Message Batches). Model
+    calls go through app.features.ai.llm."""
+    from app.features.ai import llm
 
-    return agent.get_client()
+    return llm.get_client()
 
 
 async def answer_for_eval(tenant_id: str, question: str) -> tuple[str, AiRun]:

@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     cors_origins: str = "*"
 
     anthropic_api_key: str | None = None
+    # Provider of model ids given without a "provider:" prefix (app/features/ai/llm.py).
+    ai_provider: str = "anthropic"
+    # LangSmith tracing sends prompts and replies to an outside service: off unless turned on here.
+    langsmith_tracing_enabled: bool = False
     ai_model: str = "claude-opus-5-5"
     ai_effort: str = "medium"  # low | medium | high | xhigh | max
     ai_max_tokens: int = 16000

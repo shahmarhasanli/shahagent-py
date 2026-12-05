@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.core.ratelimit import limiter  # noqa: E402
 from app.db import Base, engine, run_migrations  # noqa: E402
-from app.features.ai import agent  # noqa: E402
+from app.features.ai import llm  # noqa: E402
 from app.features.knowledge import embeddings, rerank  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -140,17 +140,34 @@ def add_knowledge(client, owner, ingest):
 # ---------- fake Claude ----------
 
 
+# The fake replaces the Anthropic SDK client under LangChain's ChatAnthropic (llm.get_client), so
+# `calls` holds the real request LangChain built and replies go through its real parsing.
+
+
 def text_block(text):
-    return SimpleNamespace(type="text", text=text)
+    return {"type": "text", "text": text}
 
 
 def tool_block(id_, name, input_):
-    return SimpleNamespace(type="tool_use", id=id_, name=name, input=input_)
+    return {"type": "tool_use", "id": id_, "name": name, "input": input_}
 
 
-def response(content, stop_reason="end_turn"):
-    usage = SimpleNamespace(input_tokens=100, output_tokens=20, cache_read_input_tokens=0)
-    return SimpleNamespace(content=content, stop_reason=stop_reason, usage=usage, stop_details=None)
+def response(content, stop_reason="end_turn", stop_details=None, cache_read=0):
+    from anthropic.types.beta import BetaMessage
+
+    return BetaMessage.model_validate(
+        {
+            "id": "msg_fake",
+            "type": "message",
+            "role": "assistant",
+            "model": "fake",
+            "content": content,
+            "stop_reason": stop_reason,
+            "stop_sequence": None,
+            "stop_details": stop_details,
+            "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": cache_read},
+        }
+    )
 
 
 class FakeBatches:
@@ -189,25 +206,43 @@ class FakeBatches:
         return entries()
 
 
+class _Raw:
+    def __init__(self, parsed):
+        self._parsed = parsed
+
+    async def parse(self):
+        return self._parsed
+
+
 class FakeClaude:
+    """Scripted replies, in order; an exception in the script is raised by that call."""
+
     def __init__(self, scripted):
         self.scripted = list(scripted)
         self.calls = []
-        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
         self.batches = FakeBatches()
-        self.messages = SimpleNamespace(batches=self.batches)
+        raw = SimpleNamespace(create=self._create_raw)
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create, with_raw_response=raw))
+        self.messages = SimpleNamespace(create=self._create, with_raw_response=raw, batches=self.batches)
 
     async def _create(self, **kwargs):
-        # Snapshot messages: the agent mutates the list after the call.
         self.calls.append({**kwargs, "messages": list(kwargs["messages"])})
-        return self.scripted.pop(0)
+        reply = self.scripted.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    async def _create_raw(self, **kwargs):
+        # Through the public attributes, so a test can wrap `beta.messages.create`.
+        create = self.beta.messages.create if "betas" in kwargs else self.messages.create
+        return _Raw(await create(**kwargs))
 
 
 @pytest.fixture
 def fake_claude(monkeypatch):
     def install(*responses):
         fake = FakeClaude(responses)
-        monkeypatch.setattr(agent, "get_client", lambda: fake)
+        monkeypatch.setattr(llm, "get_client", lambda: fake)
         return fake
 
     return install

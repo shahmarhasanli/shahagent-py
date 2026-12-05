@@ -20,6 +20,9 @@ dependencies = [
     "python-docx>=1.1",
     "openpyxl>=3.1",
     "python-pptx>=1.0",
+    "langchain-core>=1.9.1",
+    "langchain-anthropic>=1.9.0",
+    "langgraph>=1.2.25",
 ]
 
 [dependency-groups]

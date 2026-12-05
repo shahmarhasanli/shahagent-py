@@ -23,7 +23,7 @@ async def _draft(client, headers, conv, instruction=None):
 
 
 def _offered(call) -> set[str]:
-    return {t["name"] for t in call["tools"]}
+    return {t["name"] for t in call.get("tools", [])}  # no tools: the key is left out
 
 
 async def test_a_draft_is_returned_and_nothing_is_posted(client, owner, fake_claude):
