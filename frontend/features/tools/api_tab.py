@@ -1,6 +1,6 @@
 """API tools tab: a connection list on the left; the selected REST API on the right with Connection
-(base URL, default headers, authentication, test, delete) and Tools (define HTTP tools, publish,
-use cases, test). Backend: app/features/api_tools."""
+(base URL, default headers, authentication, test, delete), Import (tools from an OpenAPI spec) and
+Tools (define HTTP tools, publish, use cases, test). Backend: app/features/api_tools."""
 
 import json
 
@@ -13,6 +13,7 @@ from features.tools import api
 from features.tools.common import USE_CASES, access, auth_fields, deleted, sample_arguments, status_dot, tool_rules
 
 _SELECTED = "api_selected"  # session key: a connection id, "new", or None
+_PREVIEW = "api_openapi_preview"  # session key: {"connection": id, "source": {...}, "preview": {...}}
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 LOCATIONS = ["path", "query", "header", "body"]
 TYPES = ["string", "integer", "number", "boolean", "array", "object"]
@@ -186,6 +187,93 @@ def _connection_tab(connection: dict, manage: bool) -> None:
                 st.rerun()
 
 
+# ---------- OpenAPI import ----------
+
+
+def _spec_source(connection_id: str) -> dict | None:
+    """Pasted text, an uploaded file or a URL; None until one is given."""
+    kind = st.radio(
+        t("api_spec_source"),
+        ["paste", "file", "url"],
+        horizontal=True,
+        key=f"api_spec_kind_{connection_id}",
+        format_func=lambda k: t(f"api_spec_{k}"),
+    )
+    if kind == "url":
+        url = st.text_input(
+            t("api_spec_url"), placeholder="https://api.example.com/openapi.json", key=f"api_spec_url_{connection_id}"
+        )
+        return {"url": url.strip()} if url.strip() else None
+    if kind == "file":
+        upload = st.file_uploader(
+            t("api_spec_file"), type=["json", "yaml", "yml"], key=f"api_spec_file_{connection_id}"
+        )
+        return {"spec": upload.getvalue().decode("utf-8", errors="replace")} if upload else None
+    text = st.text_area(t("api_spec_paste"), height=200, key=f"api_spec_text_{connection_id}")
+    return {"spec": text} if text.strip() else None
+
+
+def _import_tab(connection: dict) -> None:
+    st.caption(t("api_import_hint"))
+    source = _spec_source(connection["id"])
+    if st.button(f"🔎 {t('api_spec_preview')}", disabled=source is None, key=f"api_spec_go_{connection['id']}"):
+        preview = call(api.preview_openapi, connection["id"], source)
+        if preview:
+            st.session_state[_PREVIEW] = {"connection": connection["id"], "source": source, "preview": preview}
+    saved = st.session_state.get(_PREVIEW)
+    if not saved or saved["connection"] != connection["id"]:
+        return
+    preview = saved["preview"]
+    title = " ".join(p for p in (preview["title"], preview["version"]) if p) or t("api_spec_untitled")
+    st.markdown(f"**{title}** · {t('api_spec_operations', count=len(preview['operations']))}")
+    base = connection["base_url"].rstrip("/")
+    if preview["servers"] and base not in {s.rstrip("/") for s in preview["servers"]}:
+        st.info(t("api_spec_servers", servers=", ".join(preview["servers"][:3]), base=base))
+    rows = pd.DataFrame(
+        [
+            {
+                "import": False,
+                "operation": f"{op['method']} {op['path']}",
+                "name": op["name"],
+                "summary": op["display_name"],
+                "status": op["problem"] or (t("api_spec_exists") if op["exists"] else ""),
+            }
+            for op in preview["operations"]
+        ]
+    )
+    with st.form(f"api_spec_import_{connection['id']}"):
+        edited = st.data_editor(
+            rows,
+            hide_index=True,
+            use_container_width=True,
+            disabled=["operation", "name", "summary", "status"],
+            column_config={
+                "import": st.column_config.CheckboxColumn(t("api_spec_pick")),
+                "operation": st.column_config.TextColumn(t("api_spec_operation")),
+                "name": st.column_config.TextColumn(t("api_spec_tool_name")),
+                "summary": st.column_config.TextColumn(t("tool_display_name")),
+                "status": st.column_config.TextColumn(t("api_spec_status")),
+            },
+        )
+        st.caption(t("api_spec_problem_hint"))
+        publish = st.toggle(t("api_publish_now"), value=False)
+        use_cases = st.multiselect(
+            t("use_cases_title"), USE_CASES, default=["staff"], format_func=lambda u: t(f"tool_for_{u}")
+        )
+        st.caption(t("use_cases_help"))
+        if st.form_submit_button(t("api_spec_import"), type="primary"):
+            picked = [i for i, row in enumerate(edited.to_dict("records")) if row["import"]]
+            keys = [preview["operations"][i]["key"] for i in picked if not preview["operations"][i]["problem"]]
+            if not keys:
+                st.warning(t("api_spec_pick_some"))
+            else:
+                created = call(api.import_openapi, connection["id"], saved["source"], keys, publish, use_cases)
+                if created:
+                    st.session_state.pop(_PREVIEW, None)
+                    st.success(t("api_spec_imported", count=len(created)))
+                    st.rerun()
+
+
 # ---------- tools ----------
 
 
@@ -356,7 +444,13 @@ def render() -> None:
         st.subheader(f"{status_dot(connection)} {connection['name']}")
         if connection["description"]:
             st.caption(connection["description"])
-        setup, tools = st.tabs([t("api_tab_connection"), t("tab_tools", count=len(connection["tools"]))])
+        labels = [t("api_tab_connection"), t("tab_tools", count=len(connection["tools"]))]
+        if not manage:
+            setup, tools = st.tabs(labels)
+        else:
+            setup, importer, tools = st.tabs([labels[0], t("api_tab_import"), labels[1]])
+            with importer:
+                _import_tab(connection)
         with setup:
             _connection_tab(connection, manage)
         with tools:

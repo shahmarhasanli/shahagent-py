@@ -7,10 +7,9 @@ from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
 from app.core.deps import DB
-from app.features.ai.tools import STAFF, taken_tool_names
+from app.features.ai.tools import taken_tool_names
 from app.features.api_tools import service
 from app.features.api_tools.dependencies import ToolsManagerCtx, definition, get_connection_or_404
-from app.features.api_tools.models import ApiTool
 from app.features.api_tools.schemas import ApiToolOut, ParameterIn
 
 router = APIRouter()
@@ -34,23 +33,20 @@ class ApiToolIn(BaseModel):
 @router.post("", response_model=ApiToolOut, status_code=status.HTTP_201_CREATED)
 async def create_tool(body: ApiToolIn, ctx: ToolsManagerCtx, db: DB):
     connection = await get_connection_or_404(db, body.connection_id)
-    params, schema, strict = definition(body.method, body.path, body.parameters)
+    params, _, _ = definition(body.method, body.path, body.parameters)
     name = service.tool_name(
         connection.slug, body.name or service.slugify(body.display_name, 36), await taken_tool_names(db)
     )
-    tool = ApiTool(
-        connection_id=connection.id,
-        name=name,
-        display_name=body.display_name.strip(),
+    tool = service.new_tool(
+        connection,
+        name,
+        display_name=body.display_name,
         description=body.description,
         method=body.method,
-        path=body.path.strip(),
+        path=body.path,
         parameters=params,
-        input_schema=schema,
-        strict=strict,
-        read_only=body.method == "GET",
         published=body.published,
-        use_cases=sorted(set(body.use_cases)) if body.use_cases is not None else [STAFF],
+        use_cases=body.use_cases,
         timeout_s=body.timeout_s,
         max_result_chars=body.max_result_chars,
     )

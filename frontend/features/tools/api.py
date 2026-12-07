@@ -109,3 +109,15 @@ def delete_api_tool(tool_id: str) -> None:
 
 def test_api_tool(tool_id: str, arguments: dict) -> dict:
     return api.post(f"/tools/api-tools/{tool_id}/test", json={"arguments": arguments})
+
+
+def preview_openapi(connection_id: str, source: dict) -> dict:
+    """source: {"spec": text} or {"url": ...}."""
+    return api.post(f"/tools/api-connections/{connection_id}/openapi/preview", json=source)
+
+
+def import_openapi(
+    connection_id: str, source: dict, keys: list[str], publish: bool, use_cases: list[str]
+) -> list[dict]:
+    body = {**source, "keys": keys, "publish": publish, "use_cases": use_cases}
+    return api.post(f"/tools/api-connections/{connection_id}/openapi/import", json=body)

@@ -43,7 +43,7 @@ METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 SIMPLE_TYPES = ("string", "integer", "number", "boolean")
 _PATH_VAR = re.compile(r"\{([^{}]+)\}")
 # Headers a tool parameter may not set: the connection's auth and what the HTTP client manages.
-_RESERVED_HEADERS = {"authorization", "host", "content-length", "content-type", "cookie", "transfer-encoding"}
+RESERVED_HEADERS = {"authorization", "host", "content-length", "content-type", "cookie", "transfer-encoding"}
 
 
 class ApiCallError(Exception):
@@ -89,9 +89,7 @@ def check_definition(method: str, path: str, parameters: list[dict]) -> None:
     if method == "GET" and any(p["location"] == ParamLocation.BODY for p in parameters):
         raise DefinitionError("A GET request has no body: use query parameters")
     bad = [
-        p["name"]
-        for p in parameters
-        if p["location"] == ParamLocation.HEADER and p["name"].lower() in _RESERVED_HEADERS
+        p["name"] for p in parameters if p["location"] == ParamLocation.HEADER and p["name"].lower() in RESERVED_HEADERS
     ]
     if bad:
         raise DefinitionError(f"These headers can't be tool parameters: {', '.join(bad)}")
@@ -121,6 +119,41 @@ def input_schema(parameters: list[dict]) -> tuple[dict, bool]:
     required = list(properties) if strict else [p["name"] for p in parameters if p.get("required")]
     schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
     return schema, strict
+
+
+def new_tool(
+    connection: ApiConnection,
+    name: str,
+    *,
+    display_name: str,
+    description: str,
+    method: str,
+    path: str,
+    parameters: list[dict],
+    published: bool = False,
+    use_cases: list[str] | None = None,
+    timeout_s: int = 20,
+    max_result_chars: int = 8000,
+) -> ApiTool:
+    """A new tool on the connection from checked parameters (check_definition first). A GET is
+    read-only; without use cases it is enabled for suggested replies only."""
+    schema, strict = input_schema(parameters)
+    return ApiTool(
+        connection_id=connection.id,
+        name=name,
+        display_name=display_name.strip(),
+        description=description,
+        method=method,
+        path=path.strip(),
+        parameters=parameters,
+        input_schema=schema,
+        strict=strict,
+        read_only=method == "GET",
+        published=published,
+        use_cases=sorted(set(use_cases)) if use_cases is not None else [STAFF],
+        timeout_s=timeout_s,
+        max_result_chars=max_result_chars,
+    )
 
 
 # ---------- requests ----------

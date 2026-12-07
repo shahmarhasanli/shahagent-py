@@ -531,6 +531,22 @@ to a connected REST API.
    method "Changes data". `PATCH /api/tools/api-tools/{id}` publishes and edits it, and
    `POST .../{id}/test {"arguments": {...}}` calls the API once and shows the request and the result.
 
+**From an OpenAPI spec** (Import tab): `POST /api/tools/api-connections/{id}/openapi/preview` with
+`{"spec": "<JSON or YAML>"}` or `{"url": "https://..."}` (fetched through the same outbound guard)
+lists each GET, POST, PUT, PATCH and DELETE operation as the tool it would become: its name (from
+`operationId`, else the method and path), parameters and, for operations that can't work, the
+reason. `POST .../openapi/import` with the same source and the chosen `keys` (`"GET /orders/{id}"`)
+creates them, unpublished and for suggested replies unless `publish` / `use_cases` say otherwise.
+
+- OpenAPI 3.x only (Swagger 2 is refused), at most 2 MB and 500 operations, 100 imported at once.
+- Path, query and header parameters come from the path item and the operation, local `$ref`s are
+  resolved (external ones aren't fetched), and a JSON request body's top-level fields (with `allOf`)
+  become body parameters.
+- Headers the connection sets (`Authorization`, `Content-Type` ...) and optional cookies are left out.
+  A required cookie, a body that isn't a JSON object, or a parameter name that can't be used makes
+  the operation unimportable.
+- Paths are added to the connection's base URL; the preview warns when the spec's `servers` differ.
+
 An HTTP status the API returns reaches the AI as a tool error: 401/403 as `permission` (check the
 connection's credential), 429 and 5xx as retryable `transient`, other 4xx as `business`.
 

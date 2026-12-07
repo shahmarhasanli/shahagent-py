@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.features.api_tools.models import ApiConnection, ApiTool
 
@@ -81,3 +81,16 @@ class ApiConnectionDetailOut(ApiConnectionOut):
     @classmethod
     def detail(cls, c: ApiConnection, tools: list[ApiTool]) -> "ApiConnectionDetailOut":
         return cls(**ApiConnectionOut.of(c, tools).model_dump(), tools=[ApiToolOut.model_validate(t) for t in tools])
+
+
+class SpecSource(BaseModel):
+    """Where an OpenAPI spec comes from: pasted or uploaded text, or a URL this server fetches."""
+
+    spec: str | None = Field(default=None, max_length=2_000_000)  # JSON or YAML
+    url: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "SpecSource":
+        if bool((self.spec or "").strip()) == bool((self.url or "").strip()):
+            raise ValueError("Give either the spec text or its URL")
+        return self

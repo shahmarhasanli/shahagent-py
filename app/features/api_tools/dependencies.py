@@ -7,9 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import outbound, secrets
 from app.core.deps import requires
 from app.features.ai.models import AiToolRule
-from app.features.api_tools import service
+from app.features.api_tools import openapi, service
 from app.features.api_tools.models import ApiAuthType, ApiConnection, ApiTool
-from app.features.api_tools.schemas import ParameterIn
+from app.features.api_tools.schemas import ParameterIn, SpecSource
 from app.features.roles import service as roles
 from app.features.roles.models import ResourceType
 
@@ -97,3 +97,31 @@ async def forget_tools(db: AsyncSession, names: list[str]) -> None:
         rule = await db.scalar(select(AiToolRule).where(AiToolRule.tool_name == name))
         if rule is not None:
             await db.delete(rule)
+
+
+async def read_spec(source: SpecSource) -> openapi.Spec:
+    """The spec's operations; 422 when it can't be read, 502 when its URL doesn't answer. Call it
+    with no DB connection checked out: fetching a URL takes a while."""
+    text = source.spec
+    if text is None:
+        try:
+            resp = await outbound.fetch(
+                "GET",
+                source.url.strip(),
+                headers={"Accept": "application/json, application/yaml, text/yaml"},
+                max_bytes=openapi.SPEC_MAX_BYTES + 1,
+                timeout_s=20,
+            )
+        except outbound.BlockedDestination as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from None
+        except outbound.OutboundError as e:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Couldn't fetch the spec: {e}") from None
+        if resp.status >= 400:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"The spec URL answered HTTP {resp.status}")
+        if resp.truncated:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The spec is larger than 2 MB")
+        text = resp.text
+    try:
+        return openapi.read(text)
+    except openapi.SpecError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from None
