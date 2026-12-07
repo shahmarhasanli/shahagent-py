@@ -19,7 +19,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
@@ -38,10 +38,13 @@ from app.features.ai.service import add_usage, get_ai_settings, monthly_usage, w
 from app.features.ai.tools import (
     EVENT_REFUND_APPROVAL,
     EVENT_REFUND_DECIDED,
+    TOOLS,
     Actor,
+    Tool,
     ToolContext,
     blocked_by_rules,
     execute_tool,
+    provided_tools,
     tools_for,
 )
 from app.features.conversations.models import Message, SenderType
@@ -130,6 +133,7 @@ class Prepared:
     system: list[str]  # stable part first, so it caches
     messages: list[dict]  # {"role": "user" | "assistant", "content": str}
     contact_id: str | None
+    extra: list[Tool] = field(default_factory=list)  # the workspace's provided tools (MCP, API)
 
 
 def build_system_prompt(
@@ -272,6 +276,7 @@ async def _prepare(tenant_id: str, conversation_id: str) -> Prepared | None:
             system=system,
             messages=messages,
             contact_id=conversation.contact_id,
+            extra=await provided_tools(db),
         )
 
 
@@ -346,6 +351,7 @@ async def draft_reply(
             system=[stable],
             messages=[{"role": "user", "content": prompt}],
             contact_id=conversation.contact_id,
+            extra=await provided_tools(db),
         )
         blocked = await blocked_by_rules(db, actor)
     run, text, ctx = await _run_model(tenant_id, conversation_id, prepared, actor=actor, blocked=blocked)
@@ -377,7 +383,7 @@ async def _run_model(
     workspace's rules keep from that member. `approvals`: the run may pause for staff approval
     (its state is checkpointed under `run:<run id>`)."""
     s = get_settings()
-    offered = tools_for(actor, tool_names, blocked)
+    offered = tools_for(actor, tool_names, blocked, p.extra)
     ctx = ToolContext(
         tenant_id=tenant_id,
         conversation_id=conversation_id,
@@ -385,6 +391,7 @@ async def _run_model(
         search_source=search_source,
         actor=actor,
         allowed=frozenset(t.name for t in offered),
+        extra={t.name: t for t in offered if t.name not in TOOLS},
         approvals=approvals,
     )
     run = _new_run(tenant_id, conversation_id, p.model, "running")
@@ -498,13 +505,19 @@ async def _save(tenant_id: str, conversation_id: str, run: AiRun, reply_text: st
 # ---------- staff decisions on paused runs ----------
 
 
-def _resume_context(tenant_id: str, conversation_id: str, contact_id: str | None, run: AiRun) -> ToolContext:
+def _resume_context(
+    tenant_id: str, conversation_id: str, contact_id: str | None, run: AiRun, extra: list[Tool]
+) -> ToolContext:
+    """A paused customer run's tools: the customer tools, with the workspace's provided tools as
+    they are now (one unpublished meanwhile is no longer offered)."""
+    offered = tools_for(None, None, frozenset(), extra)
     return ToolContext(
         tenant_id=tenant_id,
         conversation_id=conversation_id,
         contact_id=contact_id,
         log=list(run.tool_calls or []),
-        allowed=frozenset(t.name for t in tools_for(None, None, frozenset())),
+        allowed=frozenset(t.name for t in offered),
+        extra={t.name: t for t in offered if t.name not in TOOLS},
         approvals=True,
     )
 
@@ -555,12 +568,13 @@ async def expire_approval(tenant_id: str, run_id: str) -> bool:
             run = await db.get(AiRun, run_id)
             conversation = await get_conversation(db, conversation_id)
             contact_id = conversation.contact_id if conversation else None
+            extra = await provided_tools(db)
         observability.run_id.set(run_id)
         await _expire(
             tenant_id,
             run_id,
             conversation_id,
-            _resume_context(tenant_id, conversation_id, contact_id, run),
+            _resume_context(tenant_id, conversation_id, contact_id, run, extra),
             by_user_id=None,
         )
         return True
@@ -594,8 +608,9 @@ async def decide_refund(
             effort = ai.effort or s.ai_effort
             expired = run.created_at < datetime.now(UTC) - timedelta(hours=s.ai_approval_ttl_hours)
             contact_id = conversation.contact_id if conversation else None
+            extra = await provided_tools(db)
 
-        ctx = _resume_context(tenant_id, conversation_id, contact_id, run)
+        ctx = _resume_context(tenant_id, conversation_id, contact_id, run, extra)
         checkpointer = TenantCheckpointer(tenant_id)
         thread_id = f"run:{run_id}"
         if expired:
@@ -619,7 +634,7 @@ async def decide_refund(
         agent_run = AgentRun(
             tools=ctx,
             ref=ref,
-            definitions=[t.definition() for t in tools_for(None, None, frozenset())],
+            definitions=[t.definition() for t in tools_for(None, None, frozenset(), extra)],
             effort=effort,
             max_tokens=s.ai_max_tokens,
             max_calls=s.ai_max_tool_iterations,

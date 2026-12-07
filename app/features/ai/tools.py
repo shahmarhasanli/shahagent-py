@@ -30,6 +30,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
+import jsonschema
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -94,6 +95,9 @@ class ToolContext:
     log: list[dict] = field(default_factory=list)
     actor: Actor | None = None  # None: a customer run
     allowed: frozenset[str] = frozenset()  # tool names this run may call (set by the agent)
+    # Tools from providers (workspace MCP and API tools) offered to this run, by name. Built-in
+    # tools are looked up in TOOLS.
+    extra: dict[str, "Tool"] = field(default_factory=dict)
     sources: dict[str, str] = field(default_factory=dict)  # knowledge document id -> title, found by this run
     # The run can pause for staff approval (customer replies). Set by the hook that asks for it.
     approvals: bool = False
@@ -107,6 +111,9 @@ class ToolContext:
 Handler = Callable[[ToolContext, dict], Awaitable[str]]
 
 
+BUILTIN = "builtin"  # Tool.source: defined in this file
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -115,6 +122,11 @@ class Tool:
     handler: Handler
     audiences: frozenset[str] = frozenset({CUSTOMER})
     permissions: tuple[str, ...] = ()  # all needed by a staff member (staff runs only)
+    # Tools a workspace adds (MCP servers, APIs) often have schemas strict mode can't take. Those
+    # are sent with strict false, and execute_tool checks their arguments against the schema.
+    strict: bool = True
+    source: str = BUILTIN  # builtin | mcp | api
+    read_only: bool = True  # false: the tool changes something outside (shown as a warning to staff)
 
     def usable_by(self, actor: Actor | None) -> bool:
         if actor is None:
@@ -122,7 +134,12 @@ class Tool:
         return STAFF in self.audiences and all(p in actor.permissions for p in self.permissions)
 
     def definition(self) -> dict:
-        return {"name": self.name, "description": self.description, "input_schema": self.input_schema, "strict": True}
+        return {
+            "name": self.name,
+            "description": self.description,
+            "input_schema": self.input_schema,
+            "strict": self.strict,
+        }
 
 
 class ToolError(Exception):
@@ -697,14 +714,54 @@ async def _run_handler(tool: Tool, ctx: ToolContext, args: dict) -> str:
         ) from e
 
 
+# ---------- tools from other modules ----------
+
+# A provider returns the tools a workspace added (its published MCP and API tools), as Tool
+# objects whose `audiences` are the use cases they are enabled for. It is called with a session
+# bound to the workspace, inside the run's short prepare session, so no session stays open while
+# the model works; each handler opens what it needs. Modules register one at import time, so this
+# module never imports them.
+ToolProvider = Callable[[AsyncSession], Awaitable[list[Tool]]]
+_PROVIDERS: list[ToolProvider] = []
+
+
+def register_tool_provider(provider: ToolProvider) -> None:
+    if provider not in _PROVIDERS:
+        _PROVIDERS.append(provider)
+
+
+async def provided_tools(db: AsyncSession) -> list[Tool]:
+    """The workspace's tools from every provider. A name taken by a built-in tool or an earlier
+    provider is skipped, so a workspace tool can never stand in for a built-in one."""
+    seen = set(TOOLS)
+    out: list[Tool] = []
+    for provider in _PROVIDERS:
+        for tool in await provider(db):
+            if tool.name in seen:
+                logger.warning("Skipped provided tool %s: the name is already taken", tool.name)
+                continue
+            seen.add(tool.name)
+            out.append(tool)
+    return out
+
+
+async def all_tools(db: AsyncSession) -> dict[str, Tool]:
+    """Built-in tools and the workspace's provided tools, by name."""
+    return {**TOOLS, **{t.name: t for t in await provided_tools(db)}}
+
+
 def tools_for(
-    actor: Actor | None, names: tuple[str, ...] | None = None, blocked: frozenset[str] = frozenset()
+    actor: Actor | None,
+    names: tuple[str, ...] | None = None,
+    blocked: frozenset[str] = frozenset(),
+    extra: list[Tool] = (),
 ) -> list[Tool]:
     """The tools a run may use: customer tools, or the staff tools the member holds the permissions
-    for, minus `blocked` (the workspace's tool rules). `names` narrows it further (evaluations use
-    the knowledge tool only)."""
+    for, minus `blocked` (the workspace's tool rules). `extra`: the workspace's provided tools
+    (`provided_tools`). `names` narrows it further (evaluations use the knowledge tool only)."""
+    candidates = [*TOOLS.values(), *(t for t in extra if t.name not in TOOLS)]
     return [
-        t for t in TOOLS.values() if t.usable_by(actor) and t.name not in blocked and (names is None or t.name in names)
+        t for t in candidates if t.usable_by(actor) and t.name not in blocked and (names is None or t.name in names)
     ]
 
 
@@ -721,11 +778,22 @@ async def blocked_by_rules(db: AsyncSession, actor: Actor) -> frozenset[str]:
     return frozenset(restricted) - await granted_ids(db, ResourceType.AI_TOOL, restricted, reader)
 
 
+def _check_arguments(tool: Tool, args: dict) -> None:
+    """Arguments of a non-strict tool, checked against its schema before it runs."""
+    try:
+        jsonschema.validate(args, tool.input_schema)
+    except jsonschema.ValidationError as e:
+        where = "/".join(str(p) for p in e.absolute_path) or "input"
+        raise ToolError(ToolError.VALIDATION, f"Invalid arguments ({where}): {e.message}") from None
+    except jsonschema.SchemaError:
+        raise ToolError(ToolError.BUSINESS, "This tool's input schema is invalid; staff need to fix it.") from None
+
+
 async def execute_tool(ctx: ToolContext, name: str, args: object) -> tuple[str, bool]:
     """Run a tool through the pre-tool hooks. Returns (result_text, is_error)."""
     entry: dict = {"tool": name, "input": args}
     try:
-        tool = TOOLS.get(name)
+        tool = TOOLS.get(name) or ctx.extra.get(name)
         if tool is None:
             raise ToolError(ToolError.VALIDATION, f"Unknown tool: {name}")
         if not isinstance(args, dict):
@@ -735,6 +803,8 @@ async def execute_tool(ctx: ToolContext, name: str, args: object) -> tuple[str, 
             if redirected is not None:
                 ctx.log.append({**entry, "ok": True, "redirected_by": hook.__name__})
                 return redirected, False
+        if not tool.strict:
+            _check_arguments(tool, args)
         result = await _run_handler(tool, ctx, args)
     except _TRANSIENT_EXCEPTIONS:  # a hook could not reach the database
         logger.warning("Transient error before tool %s", name, exc_info=True)

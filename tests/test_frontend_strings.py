@@ -29,6 +29,7 @@ DYNAMIC = {
     "sender_": ["contact", "ai", "employee", "system"],
     "channel_": ["web_widget", "email", "phone", "whatsapp", "telegram", "instagram", "messenger"],
     "role_": ["owner", "admin", "agent"],
+    "tool_for_": ["customer", "staff"],
 }
 
 

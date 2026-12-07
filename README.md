@@ -31,7 +31,7 @@ uv run --group frontend streamlit run frontend/app.py
 
 It opens on http://localhost:8501 and covers sign-in/registration, the inbox (replies, internal
 notes, AI mute, status, AI run log, "test as customer"), contacts, the knowledge base, AI settings
-and usage, web widgets and the team. It only talks to the API (`SHAHAGENT_API_URL`, default
+and usage, tools (built-in tools today; MCP servers and API tools next), web widgets and the team. It only talks to the API (`SHAHAGENT_API_URL`, default
 `http://127.0.0.1:8000`), so workspace isolation is still enforced server-side. The inbox refreshes
 by polling every few seconds instead of using the SSE stream. UI strings live in each feature's
 `strings.py` (EN and AZ; a test fails if one is missing).
@@ -285,6 +285,7 @@ members. What agents get is set per workspace: `GET`/`PUT /api/roles/base/agent`
 | `contacts.read` / `contacts.manage` | see contacts / add, edit and delete them | ✓ / ✓ |
 | `knowledge.read` / `knowledge.manage` | search and read the knowledge base / change and restrict it | ✓ / |
 | `ai.draft` / `ai.manage` | draft replies with AI / change AI settings and tool access | ✓ / |
+| `tools.read` / `tools.manage` | see / add, publish and delete the workspace's MCP servers and API tools | |
 | `widgets.manage` | create and edit website chat widgets | |
 | `refunds.approve` | approve or decline refunds the AI may not file on its own | |
 | `members.manage`, `roles.manage` | add team members; manage roles and agent defaults (owners and admins only) | |
@@ -491,8 +492,27 @@ team member to edit and send. In the staff app: "✨ Draft with AI" above the re
 
 `PUT /api/ai/tools/{name}/access` (needs `ai.manage`) limits a staff tool to chosen custom roles
 and/or members, with `{"restricted": true, "role_ids": [...], "user_ids": [...]}`. `GET /api/ai/tools`
-lists every tool with who it is for, the permissions it needs and its rule. In the staff app: AI
-page, "AI tools".
+lists every tool with who it is for, the permissions it needs, its rule, its `source` (`builtin`,
+`mcp`, `api`) and whether it only reads (`read_only`). In the staff app: Tools page, "Built-in" tab.
+
+### Workspace tools (groundwork)
+
+Workspaces will add their own tools from MCP servers and REST APIs (Tools page, "MCP servers" and
+"API tools" tabs; in progress). What is in place:
+
+- Other modules hand tools to the agent with `register_tool_provider` (`app/features/ai/tools.py`).
+  A provider returns the workspace's published tools; their `audiences` are the places they are
+  enabled ("Customer chats" = `customer`, "Suggested replies" = `staff`). They are loaded in the
+  run's short prepare session, go through the same pre-tool hooks and access rules, and can never
+  take a built-in tool's name.
+- Imported schemas often can't be strict, so such a tool is sent with `strict: false` and its
+  arguments are checked against its schema before it runs (a `validation` error otherwise).
+- Calls to workspace URLs go through `app/core/outbound.py`: https only, every address and redirect
+  checked against private, loopback and link-local ranges, with a timeout and a response size cap
+  (`OUTBOUND_*` settings). `OUTBOUND_ALLOW_PRIVATE=true` allows local servers in development only.
+- Credentials are encrypted with `SECRETS_ENCRYPTION_KEY` (a Fernet key, `app/core/secrets.py`)
+  and never returned by the API. Make one with
+  `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
 
 - A restricted tool is offered to a member's draft only if they hold its permissions **and** hold
   `ai.manage` or are granted it, by name or through an active custom role. Restricted with nobody
