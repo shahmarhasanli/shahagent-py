@@ -66,3 +66,46 @@ def delete_mcp_tool(tool_id: str) -> None:
 
 def test_mcp_tool(tool_id: str, arguments: dict) -> dict:
     return api.post(f"/tools/mcp-tools/{tool_id}/test", json={"arguments": arguments})
+
+
+# ---------- API tools (app/features/api_tools) ----------
+
+
+def list_api_connections() -> list[dict]:
+    return api.get("/tools/api-connections")
+
+
+def get_api_connection(connection_id: str) -> dict:
+    return api.get(f"/tools/api-connections/{connection_id}")
+
+
+def create_api_connection(body: dict) -> dict:
+    return api.post("/tools/api-connections", json=body)
+
+
+def update_api_connection(connection_id: str, changes: dict) -> dict:
+    return api.patch(f"/tools/api-connections/{connection_id}", json=changes)
+
+
+def delete_api_connection(connection_id: str) -> None:
+    return api.delete(f"/tools/api-connections/{connection_id}")
+
+
+def test_api_connection(connection_id: str, path: str = "") -> dict:
+    return api.post(f"/tools/api-connections/{connection_id}/test", json={"path": path})
+
+
+def create_api_tool(body: dict) -> dict:
+    return api.post("/tools/api-tools", json=body)
+
+
+def update_api_tool(tool_id: str, changes: dict) -> dict:
+    return api.patch(f"/tools/api-tools/{tool_id}", json=changes)
+
+
+def delete_api_tool(tool_id: str) -> None:
+    return api.delete(f"/tools/api-tools/{tool_id}")
+
+
+def test_api_tool(tool_id: str, arguments: dict) -> dict:
+    return api.post(f"/tools/api-tools/{tool_id}/test", json={"arguments": arguments})

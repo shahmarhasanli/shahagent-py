@@ -30,7 +30,7 @@ DYNAMIC = {
     "channel_": ["web_widget", "email", "phone", "whatsapp", "telegram", "instagram", "messenger"],
     "role_": ["owner", "admin", "agent"],
     "tool_for_": ["customer", "staff"],
-    "mcp_auth_": ["none", "bearer", "api_key", "basic"],
+    "conn_auth_": ["none", "bearer", "api_key", "basic"],
 }
 
 

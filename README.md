@@ -31,7 +31,7 @@ uv run --group frontend streamlit run frontend/app.py
 
 It opens on http://localhost:8501 and covers sign-in/registration, the inbox (replies, internal
 notes, AI mute, status, AI run log, "test as customer"), contacts, the knowledge base, AI settings
-and usage, tools (built-in tools today; MCP servers and API tools next), web widgets and the team. It only talks to the API (`SHAHAGENT_API_URL`, default
+and usage, tools (built-in tools, MCP servers and REST API tools), web widgets and the team. It only talks to the API (`SHAHAGENT_API_URL`, default
 `http://127.0.0.1:8000`), so workspace isolation is still enforced server-side. The inbox refreshes
 by polling every few seconds instead of using the SSE stream. UI strings live in each feature's
 `strings.py` (EN and AZ; a test fails if one is missing).
@@ -497,8 +497,8 @@ lists every tool with who it is for, the permissions it needs, its rule, its `so
 
 ### Workspace tools
 
-Workspaces add their own tools from MCP servers (Tools page, "MCP servers" tab) and, next, REST APIs
-("API tools"). Both need `tools.read` to see and `tools.manage` to change.
+Workspaces add their own tools from MCP servers (Tools page, "MCP servers" tab) and REST APIs
+("API tools" tab). Both need `tools.read` to see and `tools.manage` to change.
 
 **MCP servers** (`app/features/mcp_connectors`, like ShahAgent-BE `McpConnectors`): remote servers
 over Streamable HTTP, with no auth, a bearer token, an API key header or basic auth.
@@ -514,6 +514,25 @@ over Streamable HTTP, with no auth, a bearer token, an API key header or basic a
 Each call opens a short MCP session and closes it. Tools the server marks `readOnlyHint` count as
 read-only; the others are shown as "Changes data". Local stdio servers and OAuth sign-in aren't
 supported.
+
+**API tools** (`app/features/api_tools`, like ShahAgent-BE `ApiTools`): one tool is one HTTP request
+to a connected REST API.
+
+1. `POST /api/tools/api-connections` connects an API: base URL, default headers (sent on every call,
+   not secret) and no auth, a bearer token, an API key header or basic auth (`user:password`).
+   `POST .../{id}/test {"path": "/health"}` sends one GET to check the address and credential.
+2. `POST /api/tools/api-tools` defines a tool on it: method, path (`/orders/{order_id}`) and
+   parameters, each with a location (`path`, `query`, `header` or `body`), type, description and
+   whether it is required. The input schema is generated from them, strict unless a parameter is an object
+   (optional values become nullable). Path values are URL-encoded as one segment, null optional values
+   are left out, a GET has no body, and a parameter can't set `Authorization` or other reserved
+   headers. The name the AI sees is `<connection slug>_<name>`.
+3. New tools are unpublished and enabled for suggested replies only; a GET is read-only, any other
+   method "Changes data". `PATCH /api/tools/api-tools/{id}` publishes and edits it, and
+   `POST .../{id}/test {"arguments": {...}}` calls the API once and shows the request and the result.
+
+An HTTP status the API returns reaches the AI as a tool error: 401/403 as `permission` (check the
+connection's credential), 429 and 5xx as retryable `transient`, other 4xx as `business`.
 
 What every workspace tool relies on:
 

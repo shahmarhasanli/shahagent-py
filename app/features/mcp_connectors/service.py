@@ -18,7 +18,6 @@ import asyncio
 import base64
 import json
 import logging
-import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -30,13 +29,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core import outbound, secrets
+from app.features.ai import tools as ai_tools
 from app.features.ai.tools import (
     CUSTOMER,
     STAFF,
-    TOOLS,
     Tool,
     ToolContext,
     ToolError,
+    register_tool_names,
     register_tool_provider,
 )
 from app.features.mcp_connectors.models import McpAuthType, McpServer, McpTool
@@ -44,8 +44,7 @@ from app.features.mcp_connectors.models import McpAuthType, McpServer, McpTool
 logger = logging.getLogger(__name__)
 
 USE_CASES = (CUSTOMER, STAFF)  # customer chats, suggested replies
-NAME_MAX = 36  # access_grants.resource_id
-_NAME_UNSAFE = re.compile(r"[^a-zA-Z0-9_-]+")
+NAME_MAX = ai_tools.TOOL_NAME_MAX
 
 
 class McpCallError(Exception):
@@ -212,37 +211,15 @@ async def call_tool(ref: ServerRef, remote_name: str, arguments: dict, *, max_ch
 
 
 def slugify(value: str, limit: int = 20) -> str:
-    slug = _NAME_UNSAFE.sub("_", value.strip().lower()).strip("_-")
-    return slug[:limit].strip("_-") or "mcp"
+    return ai_tools.slugify(value, limit, fallback="mcp")
 
 
 def tool_name(server_slug: str, remote_name: str, taken: set[str]) -> str:
-    """The AI-facing name `<server slug>_<tool>`, at most NAME_MAX characters, unique among `taken`
-    and never a built-in tool's name."""
-    base = f"{server_slug}_{_NAME_UNSAFE.sub('_', remote_name).strip('_-') or 'tool'}"[:NAME_MAX].rstrip("_-")
-    name, n = base, 2
-    while name in taken or name in TOOLS:
-        suffix = f"_{n}"
-        name, n = base[: NAME_MAX - len(suffix)] + suffix, n + 1
-    return name
+    """The AI-facing name `<server slug>_<tool>` (see ai.tools.unique_tool_name)."""
+    return ai_tools.unique_tool_name(server_slug, remote_name, taken)
 
 
-def strict_compatible(schema: object) -> bool:
-    """Whether strict tool use can take this schema as it is: every object lists all its properties
-    in `required` and sets additionalProperties false, and nothing strict mode rejects is used."""
-    if not isinstance(schema, dict):
-        return True
-    if any(k in schema for k in ("$ref", "oneOf", "allOf", "not", "if", "patternProperties")):
-        return False
-    if schema.get("type") == "object" or "properties" in schema:
-        props = schema.get("properties") or {}
-        if schema.get("additionalProperties") is not False or set(schema.get("required") or []) != set(props):
-            return False
-        if not all(strict_compatible(v) for v in props.values()):
-            return False
-    if "items" in schema and not strict_compatible(schema["items"]):
-        return False
-    return all(strict_compatible(v) for v in schema.get("anyOf") or [])
+strict_compatible = ai_tools.strict_compatible
 
 
 # ---------- tools for the agent ----------
@@ -286,4 +263,9 @@ async def provide(db: AsyncSession) -> list[Tool]:
     return [as_agent_tool(tool, server) for tool, server in rows.all()]
 
 
+async def names(db: AsyncSession) -> set[str]:
+    return set((await db.scalars(select(McpTool.name))).all())
+
+
 register_tool_provider(provide)
+register_tool_names(names)

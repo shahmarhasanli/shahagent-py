@@ -8,10 +8,9 @@ from typing import Literal
 import jsonschema
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 
 from app.core.deps import DB
-from app.features.ai.tools import STAFF
+from app.features.ai.tools import STAFF, taken_tool_names
 from app.features.mcp_connectors import service
 from app.features.mcp_connectors.dependencies import ToolsManagerCtx, get_server_or_404, server_tools
 from app.features.mcp_connectors.models import McpTool
@@ -52,7 +51,7 @@ async def import_tools(server_id: str, body: ImportIn, ctx: ToolsManagerCtx, db:
             f"These tools have an invalid input schema: {', '.join(invalid[:10])}",
         )
     existing = {t.remote_name: t for t in await server_tools(db, server_id)}
-    taken = set((await db.scalars(select(McpTool.name))).all())
+    taken = await taken_tool_names(db)  # MCP and API tools share one namespace
     use_cases = sorted(set(body.use_cases)) if body.use_cases is not None else [STAFF]
     out = []
     for remote in dict.fromkeys(body.names):

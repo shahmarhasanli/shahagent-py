@@ -750,6 +750,62 @@ async def all_tools(db: AsyncSession) -> dict[str, Tool]:
     return {**TOOLS, **{t.name: t for t in await provided_tools(db)}}
 
 
+# Names of a workspace's own tools, published or not, so a new tool never takes one (MCP and API
+# tools live in different modules, and both register here).
+ToolNames = Callable[[AsyncSession], Awaitable[set[str]]]
+_NAME_SOURCES: list[ToolNames] = []
+TOOL_NAME_MAX = 36  # access rules store the name in access_grants.resource_id
+_NAME_UNSAFE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def register_tool_names(source: ToolNames) -> None:
+    if source not in _NAME_SOURCES:
+        _NAME_SOURCES.append(source)
+
+
+async def taken_tool_names(db: AsyncSession) -> set[str]:
+    """Built-in tool names and every workspace tool's name."""
+    taken = set(TOOLS)
+    for source in _NAME_SOURCES:
+        taken |= await source(db)
+    return taken
+
+
+def slugify(value: str, limit: int = 20, fallback: str = "tool") -> str:
+    """Lowercase letters, digits, _ and -, at most `limit` characters."""
+    slug = _NAME_UNSAFE.sub("_", value.strip().lower()).strip("_-")
+    return slug[:limit].strip("_-") or fallback
+
+
+def unique_tool_name(prefix: str, name: str, taken: set[str]) -> str:
+    """`<prefix>_<name>` as a tool name: at most TOOL_NAME_MAX characters, not in `taken` (pass
+    `taken_tool_names`) and never a built-in tool's name."""
+    base = f"{prefix}_{_NAME_UNSAFE.sub('_', name).strip('_-') or 'tool'}"[:TOOL_NAME_MAX].rstrip("_-")
+    candidate, n = base, 2
+    while candidate in taken or candidate in TOOLS:
+        suffix = f"_{n}"
+        candidate, n = base[: TOOL_NAME_MAX - len(suffix)] + suffix, n + 1
+    return candidate
+
+
+def strict_compatible(schema: object) -> bool:
+    """Whether strict tool use can take this schema as it is: every object lists all its properties
+    in `required` and sets additionalProperties false, and nothing strict mode rejects is used."""
+    if not isinstance(schema, dict):
+        return True
+    if any(k in schema for k in ("$ref", "oneOf", "allOf", "not", "if", "patternProperties")):
+        return False
+    if schema.get("type") == "object" or "properties" in schema:
+        props = schema.get("properties") or {}
+        if schema.get("additionalProperties") is not False or set(schema.get("required") or []) != set(props):
+            return False
+        if not all(strict_compatible(v) for v in props.values()):
+            return False
+    if "items" in schema and not strict_compatible(schema["items"]):
+        return False
+    return all(strict_compatible(v) for v in schema.get("anyOf") or [])
+
+
 def tools_for(
     actor: Actor | None,
     names: tuple[str, ...] | None = None,
