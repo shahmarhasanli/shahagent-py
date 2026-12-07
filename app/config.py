@@ -78,6 +78,25 @@ class Settings(BaseSettings):
     # Uploaded files (knowledge documents). A local folder for now; keep it out of git.
     storage_dir: str = "./storage"
 
+    # Credentials workspaces store for their MCP servers and APIs are encrypted with this Fernet
+    # key (app/core/secrets.py). Make one with:
+    #   uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    # Without it, credentials can't be saved. Changing it makes saved credentials unreadable.
+    secrets_encryption_key: str | None = None
+    # Calls to workspace MCP servers and APIs (app/core/outbound.py) go to public HTTPS hosts only.
+    # True also allows http:// and private addresses: for local development, never in production.
+    outbound_allow_private: bool = False
+    outbound_timeout_seconds: float = 20.0
+    outbound_max_response_bytes: int = 2_000_000
+    outbound_max_redirects: int = 3
+    # Where browsers reach this API. MCP OAuth sign-in sends vendors back to
+    # {public_api_url}/api/tools/mcp-oauth/callback, which must be registered with them as is.
+    public_api_url: str = "http://localhost:8000"
+    # OAuth apps of this deployment for MCP vendors without automatic client registration, by key
+    # (app/features/mcp_connectors/catalog.py), e.g. {"google": {"client_id": "...", "client_secret": "..."}}.
+    # Secret: set it in .env only.
+    mcp_oauth_platform_clients: dict[str, dict[str, str]] = {}
+
     # Knowledge ingestion runs in a background worker inside the API process.
     knowledge_worker_enabled: bool = True
     knowledge_worker_poll_seconds: float = 2.0

@@ -346,7 +346,12 @@ class OpenAIProfile(ProviderProfile):
         return _with_effort(chat, effort)
 
     def bind_tools(self, chat, tools):
-        return chat.bind_tools([openai_tool(t, strict=True) for t in tools], strict=True) if tools else chat
+        if not tools:
+            return chat
+        # Workspace tools (MCP, APIs) may be non-strict; strict=None keeps each tool's own flag.
+        all_strict = all(t.get("strict", True) for t in tools)
+        specs = [openai_tool(t, strict=t.get("strict", True)) for t in tools]
+        return chat.bind_tools(specs, strict=True if all_strict else None)
 
 
 class DeepSeekProfile(ProviderProfile):

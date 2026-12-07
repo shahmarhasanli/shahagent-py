@@ -33,8 +33,9 @@ class AiRunOut(BaseModel):
     steps: list[dict] = []  # timed model calls, tools and approval waits
     tool_calls: list
     error: str | None
-    purpose: str = "reply"  # reply | draft | knowledge_*
+    purpose: str = "reply"  # reply | draft | subagent | knowledge_*
     acting_user_id: str | None = None  # the team member a draft was written for
+    parent_run_id: str | None = None  # subagent runs: the run that called the subagent
     created_at: datetime
 
 

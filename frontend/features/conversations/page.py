@@ -171,7 +171,8 @@ def _ai_runs(conv_id: str, replier: bool) -> None:
             [
                 {
                     t("time"): fmt_time(r["created_at"]),
-                    t("model"): r["model"],
+                    # A subagent's run sits under the run that called it.
+                    t("model"): ("↳ " if r.get("parent_run_id") else "") + r["model"],
                     t("status"): r["status"],
                     t("input_tokens"): r["input_tokens"],
                     t("output_tokens"): r["output_tokens"],
@@ -184,7 +185,7 @@ def _ai_runs(conv_id: str, replier: bool) -> None:
                     ),
                     t("error"): r["error"] or "",
                 }
-                for r in runs
+                for r in _nested(runs)
             ],
             hide_index=True,
             use_container_width=True,
@@ -194,6 +195,21 @@ def _ai_runs(conv_id: str, replier: bool) -> None:
             run = timed[0]
             st.caption(t("run_steps", time=fmt_time(run["created_at"])))
             st.dataframe([_step_row(step) for step in run["steps"]], hide_index=True, use_container_width=True)
+
+
+def _nested(runs: list[dict]) -> list[dict]:
+    """Runs in their order, each followed by the subagent runs it started."""
+    ids = {r["id"] for r in runs}
+    children: dict[str, list[dict]] = {}
+    for r in runs:
+        if r.get("parent_run_id") in ids:
+            children.setdefault(r["parent_run_id"], []).append(r)
+    out = []
+    for r in runs:
+        if r.get("parent_run_id") not in ids:
+            out.append(r)
+            out.extend(sorted(children.get(r["id"], []), key=lambda c: c["created_at"]))
+    return out
 
 
 def _step_row(step: dict) -> dict:

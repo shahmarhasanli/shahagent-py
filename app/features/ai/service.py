@@ -164,6 +164,14 @@ async def answer_for_eval(tenant_id: str, question: str) -> tuple[str, AiRun]:
     return await agent.answer_question(tenant_id, question)
 
 
+async def run_subagent(parent, **kwargs):
+    """Run a subagent for a tool call of the run `parent` (a ToolContext); see agent.run_subagent.
+    Returns an agent.SubagentResult."""
+    from app.features.ai import agent  # agent imports this module
+
+    return await agent.run_subagent(parent, **kwargs)
+
+
 async def budget_exceeded(tenant_id: str) -> bool:
     async with tenant_session(tenant_id) as db:
         return (await monthly_usage(db, await get_ai_settings(db))).exceeded

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from app.features.mcp_connectors.catalog import PROVIDERS as MCP_CATALOG
 from app.features.roles.service import PERMISSIONS
 
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
@@ -29,6 +30,13 @@ DYNAMIC = {
     "sender_": ["contact", "ai", "employee", "system"],
     "channel_": ["web_widget", "email", "phone", "whatsapp", "telegram", "instagram", "messenger"],
     "role_": ["owner", "admin", "agent"],
+    "tool_for_": ["customer", "staff"],
+    "conn_auth_": ["none", "bearer", "api_key", "basic", "oauth"],
+    "sub_mode_": ["forward", "structured"],
+    "sub_use_case_": ["customer", "staff"],
+    "sub_source_": ["builtin", "mcp", "api"],
+    # Every field of the MCP catalog (backend) needs a label on its card.
+    "mcp_catalog_field_": sorted({f.name for p in MCP_CATALOG for f in p.fields}),
 }
 
 

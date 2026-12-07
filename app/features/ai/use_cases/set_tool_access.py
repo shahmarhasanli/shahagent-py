@@ -15,7 +15,7 @@ from sqlalchemy import select
 from app.core.deps import DB
 from app.features.ai.dependencies import AiManagerCtx
 from app.features.ai.models import AiToolRule
-from app.features.ai.tools import STAFF, TOOLS
+from app.features.ai.tools import STAFF, all_tools
 from app.features.roles import service as roles
 from app.features.roles.models import ResourceType
 
@@ -37,7 +37,7 @@ class ToolAccessOut(BaseModel):
 
 @router.put("/tools/{name}/access", response_model=ToolAccessOut)
 async def set_tool_access(name: str, body: ToolAccessIn, ctx: AiManagerCtx, db: DB):
-    tool = TOOLS.get(name)
+    tool = (await all_tools(db)).get(name)
     if tool is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Tool not found")
     if STAFF not in tool.audiences:
