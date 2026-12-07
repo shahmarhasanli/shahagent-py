@@ -229,10 +229,14 @@ def _import_tab(connection: dict) -> None:
     base = connection["base_url"].rstrip("/")
     if preview["servers"] and base not in {s.rstrip("/") for s in preview["servers"]}:
         st.info(t("api_spec_servers", servers=", ".join(preview["servers"][:3]), base=base))
+    importable = sum(1 for op in preview["operations"] if not op["problem"])
+    # Ticking "Select all" rebuilds the table (a new key) with every importable operation ticked.
+    all_key = f"api_spec_all_{connection['id']}"
+    pick_all = st.checkbox(t("tools_select_all", count=importable), key=all_key)
     rows = pd.DataFrame(
         [
             {
-                "import": False,
+                "import": pick_all and not op["problem"],
                 "operation": f"{op['method']} {op['path']}",
                 "name": op["name"],
                 "summary": op["display_name"],
@@ -244,6 +248,7 @@ def _import_tab(connection: dict) -> None:
     with st.form(f"api_spec_import_{connection['id']}"):
         edited = st.data_editor(
             rows,
+            key=f"api_spec_rows_{connection['id']}_{pick_all}",
             hide_index=True,
             use_container_width=True,
             disabled=["operation", "name", "summary", "status"],

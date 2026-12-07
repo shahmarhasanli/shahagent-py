@@ -168,11 +168,19 @@ def _discovered(server: dict, manage: bool) -> None:
     if not found or not manage:
         return
     st.markdown(f"**{t('mcp_available_tools')}**")
+    keys = {d["name"]: f"mcp_pick_tool_{server['id']}_{d['name']}" for d in found}
+    all_key = f"mcp_pick_all_{server['id']}"
+
+    def pick_all() -> None:  # runs before the rerun, so the tool checkboxes take the new value
+        for key in keys.values():
+            st.session_state[key] = st.session_state[all_key]
+
+    st.checkbox(t("tools_select_all", count=len(found)), key=all_key, on_change=pick_all)
     with st.form(f"mcp_import_{server['id']}"):
         chosen = []
         for d in found:
             label = f"`{d['name']}`" + ("" if d["read_only"] else f" · :orange-badge[{t('write_tool')}]")
-            if st.checkbox(label, key=f"mcp_pick_tool_{server['id']}_{d['name']}", help=d["description"] or None):
+            if st.checkbox(label, key=keys[d["name"]], help=d["description"] or None):
                 chosen.append(d["name"])
         publish = st.toggle(t("mcp_import_publish"), value=False)
         use_cases = st.multiselect(
