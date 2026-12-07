@@ -102,6 +102,11 @@ class ToolContext:
     # The run can pause for staff approval (customer replies). Set by the hook that asks for it.
     approvals: bool = False
     pending_approval: dict | None = None
+    run_id: str | None = None  # the AiRun these tool calls belong to (a subagent's parent)
+    blocked: frozenset[str] = frozenset()  # tools the workspace's rules keep from the actor
+    # Tool results of this run, newest last, cut short. Kept in memory only (never saved or logged):
+    # a subagent that stops early hands them to its parent as partial results.
+    outputs: list[dict] = field(default_factory=list)
 
     @property
     def audience(self) -> str:
@@ -112,6 +117,8 @@ Handler = Callable[[ToolContext, dict], Awaitable[str]]
 
 
 BUILTIN = "builtin"  # Tool.source: defined in this file
+SUBAGENT = "subagent"  # Tool.source: a workspace subagent (app/features/subagents)
+OUTPUT_KEEP_CHARS = 1500  # of each tool result kept in ToolContext.outputs
 
 
 @dataclass(frozen=True)
@@ -125,8 +132,11 @@ class Tool:
     # Tools a workspace adds (MCP servers, APIs) often have schemas strict mode can't take. Those
     # are sent with strict false, and execute_tool checks their arguments against the schema.
     strict: bool = True
-    source: str = BUILTIN  # builtin | mcp | api
+    source: str = BUILTIN  # builtin | mcp | api | subagent
     read_only: bool = True  # false: the tool changes something outside (shown as a warning to staff)
+    # Tools that aren't offered on their own while this one is (a subagent's tools are used only
+    # through the subagent).
+    hides: frozenset[str] = frozenset()
 
     def usable_by(self, actor: Actor | None) -> bool:
         if actor is None:
@@ -150,11 +160,20 @@ class ToolError(Exception):
     BUSINESS = "business"  # a business rule says no; explain it to the customer
     PERMISSION = "permission"  # a prerequisite is missing or the action is not allowed
 
-    def __init__(self, category: str, message: str, *, retryable: bool = False, customer_message: str | None = None):
+    def __init__(
+        self,
+        category: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        customer_message: str | None = None,
+        extra: dict | None = None,
+    ):
         super().__init__(message)
         self.category = category
         self.retryable = retryable
         self.customer_message = customer_message
+        self.extra = extra or {}  # more fields for the model (a subagent's partial results)
 
     def payload(self) -> str:
         return json.dumps(
@@ -163,6 +182,7 @@ class ToolError(Exception):
                 "is_retryable": self.retryable,
                 "message": str(self),
                 "customer_message": self.customer_message,
+                **self.extra,
             },
             ensure_ascii=False,
         )
@@ -814,11 +834,14 @@ def tools_for(
 ) -> list[Tool]:
     """The tools a run may use: customer tools, or the staff tools the member holds the permissions
     for, minus `blocked` (the workspace's tool rules). `extra`: the workspace's provided tools
-    (`provided_tools`). `names` narrows it further (evaluations use the knowledge tool only)."""
+    (`provided_tools`). `names` narrows it further (evaluations use the knowledge tool only). A tool
+    another offered tool `hides` is left out."""
     candidates = [*TOOLS.values(), *(t for t in extra if t.name not in TOOLS)]
-    return [
+    offered = [
         t for t in candidates if t.usable_by(actor) and t.name not in blocked and (names is None or t.name in names)
     ]
+    hidden = frozenset().union(*(t.hides for t in offered))
+    return [t for t in offered if t.name not in hidden]
 
 
 async def blocked_by_rules(db: AsyncSession, actor: Actor) -> frozenset[str]:
@@ -873,4 +896,5 @@ async def execute_tool(ctx: ToolContext, name: str, args: object) -> tuple[str, 
         ctx.log.append({**entry, "ok": False, "error_category": e.category, "error": str(e)})
         return e.payload(), True
     ctx.log.append({**entry, "ok": True})
+    ctx.outputs.append({"tool": name, "result": result[:OUTPUT_KEEP_CHARS]})
     return result, False

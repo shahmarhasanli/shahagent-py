@@ -44,6 +44,8 @@ PERMISSIONS: dict[str, Permission] = {
         Permission("ai.manage"),  # AI settings and which roles may use which AI tools
         Permission("tools.read"),  # see the workspace's MCP servers, API connections and their tools
         Permission("tools.manage"),  # add, edit, publish and delete them (and their credentials)
+        Permission("subagents.read"),  # see the workspace's subagents and the tools they may use
+        Permission("subagents.manage"),  # create, edit, publish, preview and delete subagents
         Permission("refunds.approve"),  # approve or decline refunds above the AI's limit
         Permission("widgets.manage"),  # create and edit website chat widgets
         Permission("members.manage", assignable=False),  # add team members

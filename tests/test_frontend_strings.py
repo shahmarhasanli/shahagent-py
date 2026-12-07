@@ -32,6 +32,9 @@ DYNAMIC = {
     "role_": ["owner", "admin", "agent"],
     "tool_for_": ["customer", "staff"],
     "conn_auth_": ["none", "bearer", "api_key", "basic", "oauth"],
+    "sub_mode_": ["forward", "structured"],
+    "sub_use_case_": ["customer", "staff"],
+    "sub_source_": ["builtin", "mcp", "api"],
     # Every field of the MCP catalog (backend) needs a label on its card.
     "mcp_catalog_field_": sorted({f.name for p in MCP_CATALOG for f in p.fields}),
 }
