@@ -18,3 +18,51 @@ def set_tool_access(name: str, restricted: bool, role_ids: list[str], user_ids: 
 def access_subjects() -> dict:
     """Custom roles and members to choose from (the roles endpoints are open to every member)."""
     return {"roles": api.get("/roles"), "members": api.get("/roles/members")}
+
+
+# ---------- MCP servers (app/features/mcp_connectors) ----------
+
+
+def list_mcp_servers() -> list[dict]:
+    return api.get("/tools/mcp-servers")
+
+
+def get_mcp_server(server_id: str) -> dict:
+    return api.get(f"/tools/mcp-servers/{server_id}")
+
+
+def create_mcp_server(body: dict) -> dict:
+    return api.post("/tools/mcp-servers", json=body)
+
+
+def update_mcp_server(server_id: str, changes: dict) -> dict:
+    return api.patch(f"/tools/mcp-servers/{server_id}", json=changes)
+
+
+def delete_mcp_server(server_id: str) -> None:
+    return api.delete(f"/tools/mcp-servers/{server_id}")
+
+
+def test_mcp_server(server_id: str) -> dict:
+    return api.post(f"/tools/mcp-servers/{server_id}/test")
+
+
+def discover_mcp_tools(server_id: str) -> dict:
+    return api.post(f"/tools/mcp-servers/{server_id}/discover")
+
+
+def import_mcp_tools(server_id: str, names: list[str], publish: bool, use_cases: list[str]) -> list[dict]:
+    body = {"names": names, "publish": publish, "use_cases": use_cases}
+    return api.post(f"/tools/mcp-servers/{server_id}/import", json=body)
+
+
+def update_mcp_tool(tool_id: str, changes: dict) -> dict:
+    return api.patch(f"/tools/mcp-tools/{tool_id}", json=changes)
+
+
+def delete_mcp_tool(tool_id: str) -> None:
+    return api.delete(f"/tools/mcp-tools/{tool_id}")
+
+
+def test_mcp_tool(tool_id: str, arguments: dict) -> dict:
+    return api.post(f"/tools/mcp-tools/{tool_id}/test", json={"arguments": arguments})

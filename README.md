@@ -495,10 +495,27 @@ and/or members, with `{"restricted": true, "role_ids": [...], "user_ids": [...]}
 lists every tool with who it is for, the permissions it needs, its rule, its `source` (`builtin`,
 `mcp`, `api`) and whether it only reads (`read_only`). In the staff app: Tools page, "Built-in" tab.
 
-### Workspace tools (groundwork)
+### Workspace tools
 
-Workspaces will add their own tools from MCP servers and REST APIs (Tools page, "MCP servers" and
-"API tools" tabs; in progress). What is in place:
+Workspaces add their own tools from MCP servers (Tools page, "MCP servers" tab) and, next, REST APIs
+("API tools"). Both need `tools.read` to see and `tools.manage` to change.
+
+**MCP servers** (`app/features/mcp_connectors`, like ShahAgent-BE `McpConnectors`): remote servers
+over Streamable HTTP, with no auth, a bearer token, an API key header or basic auth.
+
+1. `POST /api/tools/mcp-servers` connects one (`PATCH`, `DELETE`, `GET /{id}` as usual), and
+   `POST .../{id}/test` checks the endpoint and credential.
+2. `POST .../{id}/discover` lists the server's tools, and `POST .../{id}/import {"names": [...]}`
+   turns chosen ones into workspace tools named `<server slug>_<tool>` (at most 36 characters).
+3. `PATCH /api/tools/mcp-tools/{id}` publishes a tool and picks its use cases. New tools are
+   unpublished and enabled for suggested replies only, so nothing reaches customers without a
+   choice. `POST .../{id}/test {"arguments": {...}}` runs it once and shows what the AI would read.
+
+Each call opens a short MCP session and closes it. Tools the server marks `readOnlyHint` count as
+read-only; the others are shown as "Changes data". Local stdio servers and OAuth sign-in aren't
+supported.
+
+What every workspace tool relies on:
 
 - Other modules hand tools to the agent with `register_tool_provider` (`app/features/ai/tools.py`).
   A provider returns the workspace's published tools; their `audiences` are the places they are

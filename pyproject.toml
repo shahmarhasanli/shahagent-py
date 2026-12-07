@@ -25,6 +25,7 @@ dependencies = [
     "langgraph>=1.2.25",
     "cryptography>=44",
     "jsonschema>=4.23",
+    "mcp>=2.3",
 ]
 
 [dependency-groups]

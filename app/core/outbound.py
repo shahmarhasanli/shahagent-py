@@ -21,10 +21,14 @@ import asyncio
 import ipaddress
 import socket
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import httpx
 
 from app.config import get_settings
+
+if TYPE_CHECKING:
+    import httpx2
 
 
 class BlockedDestination(Exception):
@@ -42,6 +46,16 @@ class OutboundError(Exception):
 def http_transport() -> httpx.AsyncBaseTransport | None:
     """Transport for outbound clients; None uses the network (tests pass a mock)."""
     return None
+
+
+def mcp_transport() -> "httpx2.AsyncBaseTransport | None":
+    """Transport for MCP clients (the MCP SDK uses httpx2); None uses the network (tests pass an
+    in-process server)."""
+    return None
+
+
+def _mocked() -> bool:
+    return http_transport() is not None or mcp_transport() is not None
 
 
 def _blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -62,7 +76,7 @@ async def check_url(url: str | httpx.URL) -> None:
     try:
         addresses = [ipaddress.ip_address(url.host)]
     except ValueError:
-        if http_transport() is not None:
+        if _mocked():
             return  # tests: the mock transport never touches the network
         try:
             infos = await asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443, type=socket.SOCK_STREAM)
@@ -73,8 +87,8 @@ async def check_url(url: str | httpx.URL) -> None:
         raise BlockedDestination(f"{url.host} is a private or reserved address")
 
 
-async def _check_request(request: httpx.Request) -> None:
-    await check_url(request.url)
+async def _check_request(request) -> None:  # httpx.Request or httpx2.Request
+    await check_url(str(request.url))
 
 
 def guarded_client(*, timeout: float | None = None, **kwargs) -> httpx.AsyncClient:
@@ -88,6 +102,21 @@ def guarded_client(*, timeout: float | None = None, **kwargs) -> httpx.AsyncClie
         transport=http_transport(),
         trust_env=False,
         **kwargs,
+    )
+
+
+def guarded_mcp_client(*, headers: dict[str, str] | None = None, timeout: float | None = None) -> "httpx2.AsyncClient":
+    """The same guard for the MCP SDK's client. The SDK follows only same-origin redirects itself,
+    and every request it sends is checked."""
+    import httpx2  # comes with the mcp package
+
+    s = get_settings()
+    return httpx2.AsyncClient(
+        headers=headers,
+        timeout=httpx2.Timeout(timeout or s.outbound_timeout_seconds, read=timeout or s.outbound_timeout_seconds),
+        event_hooks={"request": [_check_request]},
+        transport=mcp_transport(),
+        trust_env=False,
     )
 
 
