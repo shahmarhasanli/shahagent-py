@@ -97,6 +97,14 @@ class Settings(BaseSettings):
     # Secret: set it in .env only.
     mcp_oauth_platform_clients: dict[str, dict[str, str]] = {}
 
+    # Workflow runs are queued and run by a background worker inside the API process.
+    workflow_worker_enabled: bool = True
+    workflow_worker_poll_seconds: float = 2.0
+    # A run still "running" after this long is assumed abandoned (crashed worker) and marked failed.
+    # It is never run again: its tools may already have changed data.
+    workflow_run_lease_seconds: int = 1800
+    workflow_run_days: int = 90  # runs older than this are deleted
+
     # Knowledge ingestion runs in a background worker inside the API process.
     knowledge_worker_enabled: bool = True
     knowledge_worker_poll_seconds: float = 2.0

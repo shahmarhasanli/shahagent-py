@@ -29,6 +29,7 @@ FEATURES = [
     "mcp_connectors",
     "api_tools",
     "subagents",
+    "workflows",
 ]
 
 

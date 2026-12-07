@@ -172,6 +172,14 @@ async def run_subagent(parent, **kwargs):
     return await agent.run_subagent(parent, **kwargs)
 
 
+async def run_task(tenant_id: str, **kwargs):
+    """Run the agent for a job with no conversation (a workflow's AI step); see agent.run_task.
+    Returns an agent.TaskResult."""
+    from app.features.ai import agent  # agent imports this module
+
+    return await agent.run_task(tenant_id, **kwargs)
+
+
 async def budget_exceeded(tenant_id: str) -> bool:
     async with tenant_session(tenant_id) as db:
         return (await monthly_usage(db, await get_ai_settings(db))).exceeded
