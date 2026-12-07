@@ -149,6 +149,16 @@ def _setup(wf: dict, manage: bool) -> None:
             }
             if call(api.update_workflow, wf["id"], changes, success=t("wf_saved")):
                 st.rerun()
+    with st.expander(f"🔌 {t('wf_call_title')}"):
+        st.caption(t("wf_call_help"))
+        body = json.dumps({"input": {f["name"]: "..." for f in wf["input_fields"]}, "wait": 20})
+        st.code(
+            f"curl -X POST {api.public_api_url()}/workflows/{wf['slug']}/runs \\\n"
+            '  -H "Authorization: Bearer sa_..." \\\n'
+            '  -H "Content-Type: application/json" \\\n'
+            f"  -d '{body}'",
+            language="bash",
+        )
     if manage:
         with st.expander(f"⚠️ {t('wf_danger_zone')}"):
             st.caption(t("wf_delete_help"))
@@ -512,15 +522,23 @@ def _show_run(run: dict, manage: bool) -> None:
             st.write(run["output"])
 
 
+def _started_by(run: dict, members: dict[str, str]) -> str:
+    if run.get("api_key_id"):
+        return f"🔑 {run.get('api_key_name') or t('wf_deleted_key')}"
+    return f"👤 {members.get(run.get('started_by_user_id') or '', t('wf_former_member'))}"
+
+
 def _history(wf: dict) -> None:
     runs = call(api.list_runs, wf["id"]) or []
     if not runs:
         return
+    members = {m["user_id"]: m["full_name"] for m in call(api.members) or []}
     st.markdown(f"**{t('wf_history')}**")
     st.dataframe(
         [
             {
                 t("wf_col_time"): fmt_time(r["created_at"]),
+                t("wf_col_by"): _started_by(r, members),
                 t("wf_col_status"): f"{STATUS_ICONS.get(r['status'], '')} {t('wf_status_' + r['status'])}",
                 t("wf_col_steps"): sum(1 for s in r["steps"] if s["status"] == "completed"),
                 t("wf_tokens"): r["billed_tokens"],

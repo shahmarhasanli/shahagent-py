@@ -90,6 +90,8 @@ class WorkflowRunOut(BaseModel):
     status: str  # queued | running | completed | failed | cancelled
     trigger: str  # manual | api
     started_by_user_id: str | None
+    api_key_id: str | None = None  # set when an API key started it
+    api_key_name: str | None = None
     input: dict
     output: Any = None
     error: str | None
@@ -99,3 +101,54 @@ class WorkflowRunOut(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+
+
+class PublicWorkflowOut(BaseModel):
+    """A workflow as an API key sees it: what to call and what input it takes."""
+
+    slug: str
+    name: str
+    description: str
+    input_schema: dict  # JSON Schema of the run input
+
+
+class PublicStepOut(BaseModel):
+    key: str
+    name: str
+    status: str  # completed | failed | skipped
+    error: str | None = None
+
+
+class PublicRunOut(BaseModel):
+    """A run as the API key that started it sees it. Internal details (tool calls, AI run ids, the
+    definition) stay out."""
+
+    id: str
+    workflow: str | None  # the workflow's slug when the run started
+    status: str  # queued | running | completed | failed | cancelled
+    input: dict
+    output: Any = None
+    error: str | None
+    steps: list[PublicStepOut]
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+def public_run(run) -> PublicRunOut:
+    """`run` is a WorkflowRun."""
+    return PublicRunOut(
+        id=run.id,
+        workflow=(run.definition or {}).get("slug"),
+        status=run.status,
+        input=run.input or {},
+        output=run.output,
+        error=run.error,
+        steps=[
+            PublicStepOut(key=s["key"], name=s.get("name") or s["key"], status=s["status"], error=s.get("error"))
+            for s in run.steps or []
+        ],
+        created_at=run.created_at,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+    )

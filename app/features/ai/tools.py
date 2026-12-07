@@ -70,12 +70,14 @@ STAFF = "staff"  # runs a staff member started (drafts): act as that member
 
 @dataclass(frozen=True)
 class Actor:
-    """The staff member a run acts for. Taken from the request's TenantContext, never from the
-    conversation or the model."""
+    """Who a staff run acts for. Taken from the request's TenantContext (a team member) or from a
+    workspace API key (app/features/api_keys), never from the conversation or the model. An API key
+    has no user: it never reads restricted items or gets restricted tools (access fails closed)."""
 
-    user_id: str
+    user_id: str | None
     permissions: frozenset[str]
     role_ids: frozenset[str] = frozenset()
+    api_key_id: str | None = None
 
     @classmethod
     def from_ctx(cls, ctx) -> "Actor":

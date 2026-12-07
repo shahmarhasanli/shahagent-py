@@ -21,6 +21,7 @@ FEATURE_PACKAGES = [
     "tools",
     "subagents",
     "workflows",
+    "api_keys",
     "widget",
     "workspaces",
     "roles",

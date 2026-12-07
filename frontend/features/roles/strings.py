@@ -34,6 +34,7 @@ STRINGS = {
         "permission_workflows_manage": "Build, run and delete workflows",
         "permission_refunds_approve": "Approve refunds above the AI limit",
         "permission_widgets_manage": "Manage website chat widgets",
+        "permission_api_keys_manage": "Create, scope and revoke API keys",
         "permission_members_manage": "Add team members",
         "agent_defaults": "What every agent can do",
         "agent_defaults_help": "Agents start with these permissions; custom roles add more. Owners and admins "
@@ -76,6 +77,7 @@ STRINGS = {
         "permission_workflows_manage": "İş axınları qurmaq, işə salmaq və silmək",
         "permission_refunds_approve": "AI limitindən böyük geri ödənişləri təsdiqləmək",
         "permission_widgets_manage": "Sayt çat vidjetlərini idarə etmək",
+        "permission_api_keys_manage": "API açarları yaratmaq, əhatəsini təyin etmək və ləğv etmək",
         "permission_members_manage": "Komanda üzvü əlavə etmək",
         "agent_defaults": "Hər agentin edə bildikləri",
         "agent_defaults_help": "Agentlər bu icazələrlə başlayır; fərdi rollar əlavə icazə verir. Sahiblər və "

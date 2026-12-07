@@ -45,3 +45,13 @@ def cancel_run(run_id: str) -> dict:
 def ai_settings() -> dict:
     """The workspace's AI settings, for the providers this server offers (open to every member)."""
     return api.get("/ai/settings")
+
+
+def members() -> list[dict]:
+    """The workspace's members, to show who started a run (open to every member)."""
+    return api.get("/workspace/members")
+
+
+def public_api_url() -> str:
+    """Where outside systems call the public API (API keys), for the example on the page."""
+    return f"{api.API_URL}/api/v1"

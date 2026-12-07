@@ -30,6 +30,7 @@ FEATURES = [
     "api_tools",
     "subagents",
     "workflows",
+    "api_keys",
 ]
 
 

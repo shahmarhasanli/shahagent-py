@@ -41,6 +41,9 @@ DYNAMIC = {
     "wf_source_": ["builtin", "mcp", "api", "subagent"],
     "wf_status_": ["queued", "running", "completed", "failed", "cancelled", "skipped"],
     "wf_on_error_": ["stop", "continue"],
+    "ak_status_": ["active", "revoked", "expired"],
+    "ak_delivery_": ["pending", "delivered", "failed"],
+    "ak_run_": ["queued", "running", "completed", "failed", "cancelled"],
     "wf_op_": ["equals", "not_equals", "contains", "is_empty", "is_not_empty"],
     # Every field of the MCP catalog (backend) needs a label on its card.
     "mcp_catalog_field_": sorted({f.name for p in MCP_CATALOG for f in p.fields}),

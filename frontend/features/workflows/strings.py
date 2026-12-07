@@ -115,6 +115,12 @@ STRINGS = {
         "wf_col_status": "Status",
         "wf_col_steps": "Steps done",
         "wf_open_run": "Open a run",
+        "wf_call_title": "Call from your system",
+        "wf_call_help": "Your own systems can start this workflow with an API key (API keys page). With wait the "
+        "answer comes when the run finishes; otherwise poll the run it returns.",
+        "wf_col_by": "Started by",
+        "wf_deleted_key": "deleted key",
+        "wf_former_member": "former member",
     },
     "az": {
         "workflows": "İş axınları",
@@ -234,5 +240,11 @@ STRINGS = {
         "wf_col_status": "Status",
         "wf_col_steps": "Tamamlanan addımlar",
         "wf_open_run": "İcranı aç",
+        "wf_call_title": "Öz sisteminizdən çağırın",
+        "wf_call_help": "Öz sistemləriniz bu iş axınını API açarı ilə işə sala bilər (API açarları səhifəsi). wait "
+        "ilə cavab icra bitəndə gəlir; əks halda qaytarılan icranı yoxlayın.",
+        "wf_col_by": "Başladan",
+        "wf_deleted_key": "silinmiş açar",
+        "wf_former_member": "keçmiş üzv",
     },
 }
