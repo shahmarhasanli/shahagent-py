@@ -39,6 +39,7 @@ from app.features.ai.tools import (
     register_tool_names,
     register_tool_provider,
 )
+from app.features.mcp_connectors import oauth
 from app.features.mcp_connectors.models import McpAuthType, McpServer, McpTool
 
 logger = logging.getLogger(__name__)
@@ -50,10 +51,11 @@ NAME_MAX = ai_tools.TOOL_NAME_MAX
 class McpCallError(Exception):
     """A test, discovery or tool call failed. The message is safe to show to staff."""
 
-    def __init__(self, message: str, *, transient: bool = False, blocked: bool = False):
+    def __init__(self, message: str, *, transient: bool = False, blocked: bool = False, auth: bool = False):
         super().__init__(message)
         self.transient = transient
         self.blocked = blocked
+        self.auth = auth  # the server refused the credential, or the OAuth sign-in needs renewing
 
 
 @dataclass(frozen=True)
@@ -64,13 +66,32 @@ class ServerRef:
     auth_type: str
     auth_header_name: str | None
     credential: str | None  # still encrypted
+    server_id: str = ""
+    tenant_id: str = ""
+    oauth_tokens: str | None = None  # still encrypted; oauth.bearer refreshes them
 
     @classmethod
     def of(cls, server: McpServer) -> "ServerRef":
-        return cls(server.url, server.auth_type, server.auth_header_name, server.credential)
+        return cls(
+            server.url,
+            server.auth_type,
+            server.auth_header_name,
+            server.credential,
+            server.id,
+            server.tenant_id,
+            server.oauth_tokens,
+        )
+
+    async def auth_headers(self) -> dict[str, str]:
+        if self.auth_type != McpAuthType.OAUTH:
+            return self.headers()
+        try:
+            return {"Authorization": f"Bearer {await oauth.bearer(self)}"}
+        except oauth.OAuthError as e:
+            raise McpCallError(str(e), auth=e.sign_in_again) from None
 
     def headers(self) -> dict[str, str]:
-        if self.auth_type == McpAuthType.NONE or not self.credential:
+        if self.auth_type in (McpAuthType.NONE, McpAuthType.OAUTH) or not self.credential:
             return {}
         try:
             value = secrets.decrypt(self.credential)
@@ -109,17 +130,19 @@ def _as_call_error(e: BaseException) -> McpCallError:
         return McpCallError(f"Can't reach the MCP server ({name})", transient=True)
     if name == "HTTPStatusError":
         status = getattr(getattr(leaf, "response", None), "status_code", None)
-        hint = " Check the server's credentials." if status in (401, 403) else ""
+        hint = " Check the server's credentials or sign in again." if status in (401, 403) else ""
         return McpCallError(
-            f"The MCP server answered HTTP {status}.{hint}", transient=status is not None and status >= 500
+            f"The MCP server answered HTTP {status}.{hint}",
+            transient=status is not None and status >= 500,
+            auth=status in (401, 403),
         )
     message = str(leaf) or name
     return McpCallError(f"MCP error: {message[:300]}")
 
 
 @asynccontextmanager
-async def _session(ref: ServerRef) -> AsyncIterator[tuple[ClientSession, object]]:
-    client = outbound.guarded_mcp_client(headers=ref.headers())
+async def _session(ref: ServerRef, headers: dict[str, str]) -> AsyncIterator[tuple[ClientSession, object]]:
+    client = outbound.guarded_mcp_client(headers=headers)
     async with client, streamable_http_client(ref.url, http_client=client) as (read, write):
         async with ClientSession(read, write) as session:
             yield session, await session.initialize()
@@ -128,9 +151,10 @@ async def _session(ref: ServerRef) -> AsyncIterator[tuple[ClientSession, object]
 async def _run(ref: ServerRef, work):
     """Open a session, run `work(session, initialize result)`, close it; within the outbound timeout."""
     await outbound.check_url(ref.url)  # a clear error before the SDK wraps it
+    headers = await ref.auth_headers()  # an OAuth token is refreshed here, before the session opens
     try:
         async with asyncio.timeout(get_settings().outbound_timeout_seconds * 2):
-            async with _session(ref) as (session, init):
+            async with _session(ref, headers) as (session, init):
                 return await work(session, init)
     except McpCallError:
         raise
@@ -214,6 +238,15 @@ def slugify(value: str, limit: int = 20) -> str:
     return ai_tools.slugify(value, limit, fallback="mcp")
 
 
+def free_slug(name: str, taken: set[str]) -> str:
+    """A server slug made from `name` that no other server of the workspace uses."""
+    slug, n = slugify(name), 2
+    while slug in taken:
+        slug = f"{slugify(name, 17)}_{n}"
+        n += 1
+    return slug
+
+
 def tool_name(server_slug: str, remote_name: str, taken: set[str]) -> str:
     """The AI-facing name `<server slug>_<tool>` (see ai.tools.unique_tool_name)."""
     return ai_tools.unique_tool_name(server_slug, remote_name, taken)
@@ -232,6 +265,13 @@ def _handler(ref: ServerRef, remote_name: str, max_chars: int):
         except McpCallError as e:
             if e.blocked:
                 raise ToolError(ToolError.PERMISSION, "This tool's server address is not allowed.") from None
+            if e.auth:
+                if ref.auth_type == McpAuthType.OAUTH and ref.server_id:
+                    await oauth.mark_sign_in_again(ref.tenant_id, ref.server_id)
+                raise ToolError(
+                    ToolError.PERMISSION,
+                    "The server refused this workspace's sign-in. A team member needs to connect it again.",
+                ) from None
             if e.transient:
                 raise ToolError(ToolError.TRANSIENT, str(e), retryable=True) from None
             raise ToolError(ToolError.BUSINESS, str(e)) from None

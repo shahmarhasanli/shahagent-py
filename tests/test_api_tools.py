@@ -5,9 +5,7 @@ import json
 
 import httpx
 import pytest
-from cryptography.fernet import Fernet
 
-from app.config import get_settings
 from app.core import outbound
 from tests.conftest import headers_of, response, text_block, tool_block
 from tests.test_agent_tools import _results
@@ -44,11 +42,6 @@ def mock_api(monkeypatch) -> _Api:
     api = _Api()
     monkeypatch.setattr(outbound, "http_transport", lambda: httpx.MockTransport(api))
     return api
-
-
-@pytest.fixture
-def secret_key(monkeypatch):
-    monkeypatch.setattr(get_settings(), "secrets_encryption_key", Fernet.generate_key().decode())
 
 
 async def _connect(client, headers, **extra) -> dict:

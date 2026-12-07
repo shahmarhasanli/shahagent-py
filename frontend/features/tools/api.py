@@ -68,6 +68,21 @@ def test_mcp_tool(tool_id: str, arguments: dict) -> dict:
     return api.post(f"/tools/mcp-tools/{tool_id}/test", json={"arguments": arguments})
 
 
+def list_mcp_catalog() -> list[dict]:
+    return api.get("/tools/mcp-catalog")
+
+
+def connect_mcp_catalog(provider_id: str, body: dict) -> dict:
+    """body: {"fields", "access_token", "oauth_client_id", "oauth_client_secret"}; the answer says
+    what happened or what's needed (an authorize URL, a token or an OAuth client)."""
+    return api.post(f"/tools/mcp-catalog/{provider_id}/connect", json=body)
+
+
+def start_mcp_oauth(server_id: str, body: dict | None = None) -> dict:
+    """body: optional {"client_id", "client_secret"}; same answer as connect_mcp_catalog."""
+    return api.post(f"/tools/mcp-servers/{server_id}/oauth/start", json=body or {})
+
+
 # ---------- API tools (app/features/api_tools) ----------
 
 

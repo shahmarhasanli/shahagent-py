@@ -12,8 +12,9 @@ class McpAuthType:
     BEARER = "bearer"  # Authorization: Bearer <credential>
     API_KEY = "api_key"  # <auth_header_name>: <credential>
     BASIC = "basic"  # Authorization: Basic base64(<credential>), credential is "user:password"
+    OAUTH = "oauth"  # MCP OAuth sign-in: Authorization: Bearer <access token>, refreshed (oauth.py)
 
-    ALL = (NONE, BEARER, API_KEY, BASIC)
+    ALL = (NONE, BEARER, API_KEY, BASIC, OAUTH)
 
 
 class McpServer(TenantOwned, Base):
@@ -31,6 +32,17 @@ class McpServer(TenantOwned, Base):
     auth_type: Mapped[str] = mapped_column(String(20), default=McpAuthType.NONE)
     auth_header_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     credential: Mapped[str | None] = mapped_column(Text, nullable=True)  # encrypted (app.core.secrets)
+    # Set when connected from the catalog (catalog.py), e.g. "linear"; None for a custom server.
+    catalog_provider_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # MCP OAuth (auth_type "oauth", see oauth.py). `oauth` holds the endpoints found at discovery
+    # {issuer, authorization_endpoint, token_endpoint, resource, scope, token_auth, client_source};
+    # the client secret, tokens {access_token, refresh_token, expires_at} and a sign-in in progress
+    # {verifier, nonce} are encrypted JSON.
+    oauth_client_id: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    oauth_client_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    oauth: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    oauth_tokens: Mapped[str | None] = mapped_column(Text, nullable=True)
+    oauth_pending: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The tools the server listed at the last discovery: [{name, title, description, input_schema,
     # read_only}]. Importing one creates an McpTool.
     discovered: Mapped[list] = mapped_column(JSON, default=list)

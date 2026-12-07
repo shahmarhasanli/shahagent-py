@@ -8,10 +8,25 @@ import streamlit as st
 
 from core.i18n import t
 from core.ui import call, can, fmt_time
-from features.tools import api
-from features.tools.common import USE_CASES, access, auth_fields, deleted, sample_arguments, status_dot, tool_rules
+from features.tools import api, mcp_catalog
+from features.tools.common import (
+    AUTH_TYPES,
+    USE_CASES,
+    access,
+    auth_fields,
+    deleted,
+    sample_arguments,
+    status_dot,
+    tool_rules,
+)
 
-_SELECTED = "mcp_selected"  # session key: a server id, "new", or None
+_SELECTED = "mcp_selected"  # session key: a server id, "catalog", "new", or None
+_MCP_AUTH_TYPES = [*AUTH_TYPES, "oauth"]  # MCP servers can also sign in with OAuth
+
+
+def _select(value: str | None) -> None:
+    st.session_state[_SELECTED] = value
+    st.rerun()
 
 
 def _server_rail(servers: list[dict], manage: bool) -> None:
@@ -19,9 +34,12 @@ def _server_rail(servers: list[dict], manage: bool) -> None:
     query = st.text_input(
         t("mcp_search"), key="mcp_search", placeholder=t("mcp_search"), label_visibility="collapsed"
     ).strip()
-    if manage and st.button(f"＋ {t('mcp_new_server')}", use_container_width=True):
-        st.session_state[_SELECTED] = "new"
-        st.rerun()
+    if manage:
+        kind = "primary" if st.session_state.get(_SELECTED) == "catalog" else "secondary"
+        if st.button(f"✨ {t('mcp_popular_servers')}", use_container_width=True, type=kind):
+            _select("catalog")
+        if st.button(f"＋ {t('mcp_new_server')}", use_container_width=True):
+            _select("new")
     if not servers:
         st.caption(t("mcp_no_servers"))
         return
@@ -48,7 +66,12 @@ def _server_fields(server: dict | None) -> dict:
         help=t("mcp_endpoint_help"),
     )
     description = st.text_area(t("field_description"), value=current.get("description", ""), height=68)
-    return {"name": name.strip(), "url": url.strip(), "description": description, **auth_fields(server)}
+    return {
+        "name": name.strip(),
+        "url": url.strip(),
+        "description": description,
+        **auth_fields(server, _MCP_AUTH_TYPES),
+    }
 
 
 def _new_server() -> None:
@@ -67,6 +90,26 @@ def _new_server() -> None:
                 st.rerun()
 
 
+def _oauth_status(server: dict, manage: bool) -> None:
+    """An OAuth server: signed in or not, and a button to sign in (again) in the browser."""
+    with st.container(border=True):
+        if server["oauth_connected"]:
+            st.markdown(f":green-badge[✓ {t('mcp_oauth_signed_in')}]")
+        else:
+            st.markdown(f":orange-badge[{t('mcp_oauth_not_signed_in')}]")
+        st.caption(t("mcp_oauth_help"))
+        if not manage:
+            return
+        key = f"mcp_oauth_{server['id']}"
+        with st.form(key, border=False):
+            client = mcp_catalog.client_fields(key, server["name"])
+            label = t("mcp_oauth_sign_in_again") if server["oauth_connected"] else t("mcp_oauth_sign_in")
+            if st.form_submit_button(f"🔑 {label}"):
+                body = client if client.get("client_id") else None
+                result = call(api.start_mcp_oauth, server["id"], body)
+                mcp_catalog.handle_sign_in(result, server["name"], key, _select)
+
+
 def _setup_tab(server: dict, manage: bool) -> None:
     st.markdown(
         f":violet-badge[{t('mcp_transport_badge')}] :gray-badge[{t('conn_auth_' + server['auth_type'])}]"
@@ -77,6 +120,8 @@ def _setup_tab(server: dict, manage: bool) -> None:
         st.error(t("last_error", error=server["last_error"]))
     elif server["last_test_at"]:
         st.success(t("last_ok", when=fmt_time(server["last_test_at"])))
+    if server["auth_type"] == "oauth":
+        _oauth_status(server, manage)
     if not manage:
         st.write(server["url"])
         return
@@ -236,8 +281,10 @@ def render() -> None:
     if servers is None:
         return
     selected = st.session_state.get(_SELECTED)
-    if selected not in {"new", *(s["id"] for s in servers)}:
+    if selected not in {"new", "catalog", *(s["id"] for s in servers)}:
         selected = st.session_state[_SELECTED] = None
+    if selected is None and not servers:
+        selected = "catalog"  # a workspace with no servers starts on the popular ones
     rail, detail = st.columns([1, 3], gap="large")
     with rail:
         _server_rail(servers, manage)
@@ -245,12 +292,16 @@ def render() -> None:
         if selected == "new" and manage:
             _new_server()
             return
+        if selected == "catalog":
+            mcp_catalog.render(manage, open_server=_select, new_server=lambda: _select("new"))
+            return
         if selected is None:
             st.info(t("mcp_select_server") if servers else t("mcp_empty_state"))
             return
         server = call(api.get_mcp_server, selected)
         if server is None:
             return
+        mcp_catalog.sign_in_panel(_select)
         st.subheader(f"{status_dot(server)} {server['name']}")
         if server["description"]:
             st.caption(server["description"])

@@ -89,6 +89,13 @@ class Settings(BaseSettings):
     outbound_timeout_seconds: float = 20.0
     outbound_max_response_bytes: int = 2_000_000
     outbound_max_redirects: int = 3
+    # Where browsers reach this API. MCP OAuth sign-in sends vendors back to
+    # {public_api_url}/api/tools/mcp-oauth/callback, which must be registered with them as is.
+    public_api_url: str = "http://localhost:8000"
+    # OAuth apps of this deployment for MCP vendors without automatic client registration, by key
+    # (app/features/mcp_connectors/catalog.py), e.g. {"google": {"client_id": "...", "client_secret": "..."}}.
+    # Secret: set it in .env only.
+    mcp_oauth_platform_clients: dict[str, dict[str, str]] = {}
 
     # Knowledge ingestion runs in a background worker inside the API process.
     knowledge_worker_enabled: bool = True

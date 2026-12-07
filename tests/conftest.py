@@ -14,13 +14,21 @@ os.environ["KNOWLEDGE_WORKER_ENABLED"] = "false"  # tests run ingestion jobs wit
 os.environ["AI_MAINTENANCE_WORKER_ENABLED"] = "false"  # tests call ai.worker.worker.run_once()
 os.environ["STORAGE_DIR"] = tempfile.mkdtemp(prefix="shahagent-test-storage-")
 
+import asyncio  # noqa: E402
+
 import httpx  # noqa: E402
+import httpx2  # noqa: E402
 import pytest  # noqa: E402
+from cryptography.fernet import Fernet  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
+from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
+from mcp_types import ToolAnnotations  # noqa: E402
 from sqlalchemy import make_url, text  # noqa: E402
 from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 
 from app.config import get_settings  # noqa: E402
+from app.core import outbound  # noqa: E402
 from app.core.ratelimit import limiter  # noqa: E402
 from app.db import Base, engine, run_migrations  # noqa: E402
 from app.features.ai import llm  # noqa: E402
@@ -333,3 +341,62 @@ def fake_reranker(monkeypatch):
         return fake
 
     return install
+
+
+# ---------- MCP servers and secrets (tools tests) ----------
+
+
+class _Recorder:
+    """ASGI wrapper that remembers the Authorization header of each request to the MCP server."""
+
+    def __init__(self, app):
+        self.app, self.auth = app, []
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            self.auth.append(dict(scope["headers"]).get(b"authorization", b"").decode())
+        await self.app(scope, receive, send)
+
+
+@pytest.fixture
+async def mcp_server(monkeypatch):
+    server = MCPServer("orders")
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True))
+    def get_order(order_id: str) -> str:
+        """Look up an order by its id."""
+        return f"order {order_id} shipped"
+
+    @server.tool()
+    def cancel_order(order_id: str) -> str:
+        """Cancel an order."""
+        if order_id == "X":
+            raise ValueError("order X can't be cancelled")
+        return f"order {order_id} cancelled"
+
+    app = server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    recorder = _Recorder(app)
+    monkeypatch.setattr(outbound, "mcp_transport", lambda: httpx2.ASGITransport(app=recorder))
+    # The server's lifespan must start and stop in one task; pytest runs fixture setup and
+    # teardown in different ones, so a background task holds it open.
+    started, stop = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        async with app.router.lifespan_context(app):
+            started.set()
+            await stop.wait()
+
+    task = asyncio.create_task(hold())
+    await started.wait()
+    yield recorder
+    stop.set()
+    await task
+
+
+@pytest.fixture
+def secret_key(monkeypatch):
+    monkeypatch.setattr(get_settings(), "secrets_encryption_key", Fernet.generate_key().decode())

@@ -6,7 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import outbound, secrets
 from app.core.deps import requires
+from app.db import utcnow
 from app.features.ai.models import AiToolRule
+from app.features.mcp_connectors import service
 from app.features.mcp_connectors.models import McpAuthType, McpServer, McpTool
 from app.features.roles import service as roles
 from app.features.roles.models import ResourceType
@@ -44,7 +46,7 @@ async def check_endpoint(url: str) -> None:
 def check_auth(auth_type: str, header_name: str | None, has_credential: bool) -> None:
     if auth_type == McpAuthType.API_KEY and not (header_name or "").strip():
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "API key auth needs a header name")
-    if auth_type != McpAuthType.NONE and not has_credential:
+    if auth_type not in (McpAuthType.NONE, McpAuthType.OAUTH) and not has_credential:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This authentication needs a credential")
 
 
@@ -64,3 +66,28 @@ async def forget_tools(db: AsyncSession, names: list[str]) -> None:
         rule = await db.scalar(select(AiToolRule).where(AiToolRule.tool_name == name))
         if rule is not None:
             await db.delete(rule)
+
+
+async def refresh_discovery(db: AsyncSession, server: McpServer) -> str | None:
+    """Ask the server for its tools and save the list (and the test result) on the row. Commits
+    first, so no DB connection is held while the server answers. Returns the error, or None."""
+    ref = service.ServerRef.of(server)
+    await db.commit()
+    try:
+        found = await service.discover(ref)
+    except service.McpCallError as e:
+        server.last_test_at, server.last_error = utcnow(), str(e)
+        await db.commit()
+        return str(e)
+    server.discovered, server.discovered_at = found, utcnow()
+    server.last_test_at, server.last_error = utcnow(), None
+    await db.commit()
+    return None
+
+
+def forget_sign_in(server: McpServer, *, keep_client: bool = True) -> None:
+    """Drop a server's OAuth tokens and any sign-in in progress (its address or auth changed)."""
+    server.oauth_tokens = server.oauth_pending = None
+    if not keep_client:
+        server.oauth = None
+        server.oauth_client_id = server.oauth_client_secret = None

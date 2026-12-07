@@ -55,3 +55,10 @@ def create_stream_ticket(session_id: str, tenant_id: str, expires: timedelta) ->
     headers, so this goes in the URL instead of the long-lived session token)."""
     claims = {"sub": session_id, "tid": tenant_id, "typ": "stream", "jti": secrets.token_urlsafe(12)}
     return _encode(claims, expires)
+
+
+def create_mcp_oauth_state(server_id: str, tenant_id: str, nonce: str, expires: timedelta) -> str:
+    """The `state` of an MCP OAuth sign-in: says which workspace and server the vendor's answer
+    belongs to, and can't be forged or reused after `expires` (the nonce must match the server's
+    pending sign-in)."""
+    return _encode({"sub": server_id, "tid": tenant_id, "nonce": nonce, "typ": "mcp_oauth"}, expires)

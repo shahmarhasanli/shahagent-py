@@ -501,7 +501,7 @@ Workspaces add their own tools from MCP servers (Tools page, "MCP servers" tab) 
 ("API tools" tab). Both need `tools.read` to see and `tools.manage` to change.
 
 **MCP servers** (`app/features/mcp_connectors`, like ShahAgent-BE `McpConnectors`): remote servers
-over Streamable HTTP, with no auth, a bearer token, an API key header or basic auth.
+over Streamable HTTP, with no auth, a bearer token, an API key header, basic auth or OAuth sign-in.
 
 1. `POST /api/tools/mcp-servers` connects one (`PATCH`, `DELETE`, `GET /{id}` as usual), and
    `POST .../{id}/test` checks the endpoint and credential.
@@ -512,8 +512,38 @@ over Streamable HTTP, with no auth, a bearer token, an API key header or basic a
    choice. `POST .../{id}/test {"arguments": {...}}` runs it once and shows what the AI would read.
 
 Each call opens a short MCP session and closes it. Tools the server marks `readOnlyHint` count as
-read-only; the others are shown as "Changes data". Local stdio servers and OAuth sign-in aren't
-supported.
+read-only; the others are shown as "Changes data". Local stdio servers aren't supported.
+
+**Popular servers** (the tab opens on them while a workspace has no server): 20 hosted MCP servers
+(Linear, Notion, Slack, HubSpot, Stripe, GitHub, Shopify, the Google servers ...), the same list as
+ShahAgent-BE's catalog (`app/features/mcp_connectors/catalog.py`). `GET /api/tools/mcp-catalog`
+lists them with this workspace's server for each; `POST /api/tools/mcp-catalog/{id}/connect` with
+`fields` (Shopify store, Zendesk subdomain, Intercom region) connects one:
+
+- GitHub, Intercom and Paddle take a personal `access_token`: the server is saved as a bearer server
+  and its tools are discovered at once.
+- Everything else signs in with **MCP OAuth** (`app/features/mcp_connectors/oauth.py`). The answer
+  carries an `authorize_url` to open in the browser. The vendor sends the browser back to
+  `GET /api/tools/mcp-oauth/callback`, which stores the tokens and discovers the tools; the staff
+  app waits for it and opens the server.
+- The client comes from automatic registration (RFC 7591) when the vendor offers it, otherwise from
+  the platform app in `MCP_OAUTH_PLATFORM_CLIENTS` (the Google servers:
+  `{"google": {"client_id": "...", "client_secret": "..."}}`), otherwise the answer has
+  `needs_oauth_client` and the `redirect_uri` to register, and staff paste `oauth_client_id` and
+  `oauth_client_secret`.
+- A manual server can use `auth_type: "oauth"` too; `POST /api/tools/mcp-servers/{id}/oauth/start`
+  signs in (again).
+
+How sign-in works: discovery reads the server's protected-resource and authorization-server
+metadata (S256 PKCE required, https endpoints), every call goes through the outbound guard, and the
+`state` is a 10-minute signed token holding the workspace, server and a one-time nonce. Tokens and
+client secrets are encrypted (`SECRETS_ENCRYPTION_KEY`) and never returned. An access token is
+refreshed a minute before it expires, once even under concurrent calls; a refused refresh or a 401
+marks the server "Sign in again", and the AI gets a `permission` tool error. A sign-in grants the
+whole workspace that account's access.
+
+The redirect URI is `PUBLIC_API_URL` (default `http://localhost:8000`) + `/api/tools/mcp-oauth/callback`,
+so set `PUBLIC_API_URL` to the API's public address in production.
 
 **API tools** (`app/features/api_tools`, like ShahAgent-BE `ApiTools`): one tool is one HTTP request
 to a connected REST API.

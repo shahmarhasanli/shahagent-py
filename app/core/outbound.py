@@ -135,6 +135,7 @@ async def fetch(
     headers: dict[str, str] | None = None,
     params: dict | None = None,
     json: object = None,
+    data: dict[str, str] | None = None,  # a form-encoded body (OAuth token requests)
     timeout_s: float | None = None,
     max_bytes: int | None = None,
 ) -> OutboundResponse:
@@ -143,7 +144,7 @@ async def fetch(
     limit = max_bytes or get_settings().outbound_max_response_bytes
     try:
         async with guarded_client(timeout=timeout_s) as client:
-            async with client.stream(method, url, headers=headers, params=params, json=json) as resp:
+            async with client.stream(method, url, headers=headers, params=params, json=json, data=data) as resp:
                 body, truncated = bytearray(), False
                 async for chunk in resp.aiter_bytes():
                     body.extend(chunk)

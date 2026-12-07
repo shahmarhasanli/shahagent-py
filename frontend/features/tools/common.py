@@ -50,13 +50,13 @@ def sample_arguments(schema: dict) -> dict:
     return out
 
 
-def auth_fields(current: dict | None) -> dict:
+def auth_fields(current: dict | None, types: list[str] = AUTH_TYPES) -> dict:
     """Authentication inputs of a server or connection: auth type, header name, credential."""
     current = current or {}
     auth = st.selectbox(
         t("conn_auth_type"),
-        AUTH_TYPES,
-        index=AUTH_TYPES.index(current.get("auth_type", "none")),
+        types,
+        index=types.index(current.get("auth_type", "none")),
         format_func=lambda a: t(f"conn_auth_{a}"),
     )
     header = st.text_input(
