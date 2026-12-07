@@ -5,7 +5,8 @@
 - A run is queued (`enqueue`) and claimed by the worker (`claim_next_run`, worker.py) with
   `FOR UPDATE SKIP LOCKED`, like knowledge ingestion. `execute` then runs its steps in order.
 - A run acts as the member who started it: their permissions and custom roles are rebuilt from
-  their membership when it executes (`actor_for`), and the workspace's tool rules apply. AI steps
+  their membership when it executes (`actor_for`), and the workspace's tool rules apply. A run an
+  API key started acts as that key (`api_keys.service.actor_for_key`), checked again when it runs. AI steps
   are ordinary AI runs (`ai.service.run_task`); tool steps go through `ai.tools.execute_tool`, so
   every pre-tool hook applies to both.
 - No DB session is open during a model or tool call: each step reads and saves in short sessions.
@@ -37,9 +38,12 @@ from app.features.ai.tools import (
     provided_tools,
     tools_for,
 )
+from app.features.api_keys import service as api_keys
+from app.features.api_keys.models import ApiKey
 from app.features.roles import service as roles
 from app.features.workflows import templates
 from app.features.workflows.models import RunStatus, StepKind, StepStatus, Workflow, WorkflowRun
+from app.features.workflows.schemas import public_run
 from app.features.workspaces.models import Membership
 
 log = logging.getLogger(__name__)
@@ -187,6 +191,7 @@ def resolve_model(provider: str | None, model: str | None) -> str | None:
 
 def snapshot(wf: Workflow) -> dict:
     return {
+        "slug": wf.slug,
         "input_fields": wf.input_fields or [],
         "steps": wf.steps or [],
         "output": wf.output or "",
@@ -244,25 +249,51 @@ async def claim_next_run() -> tuple[str, str] | None:
         return claimed
 
 
+RUN_FINISHED = "workflow_run.finished"  # the webhook event for a run an API key started
+
+
+async def notify_finished(db, run: WorkflowRun) -> None:
+    """Queue the webhook of the API key that started the run (if it has one) in `db`; the caller
+    commits it together with the run's final state."""
+    if run.api_key_id:
+        await api_keys.queue_event(db, run.api_key_id, RUN_FINISHED, public_run(run).model_dump(mode="json"))
+
+
 async def fail_abandoned() -> int:
     """Mark runs whose worker stopped updating them as failed; they are not run again."""
     s = get_settings()
     cutoff = utcnow() - timedelta(seconds=s.workflow_run_lease_seconds)
     async with SessionLocal() as db:
-        result = await db.execute(
+        rows = (
+            await db.execute(
+                select(WorkflowRun.id, WorkflowRun.tenant_id, WorkflowRun.api_key_id)
+                .where(WorkflowRun.status == RunStatus.RUNNING, WorkflowRun.locked_at < cutoff)
+                # Maintenance across every workspace; it only touches abandoned run rows.
+                .execution_options(**{SKIP_TENANT_FILTER: True})
+            )
+        ).all()
+        if not rows:
+            return 0
+        await db.execute(
             update(WorkflowRun)
-            .where(WorkflowRun.status == RunStatus.RUNNING, WorkflowRun.locked_at < cutoff)
+            .where(WorkflowRun.id.in_([r.id for r in rows]), WorkflowRun.status == RunStatus.RUNNING)
             .values(
                 status=RunStatus.FAILED,
                 error="Interrupted: the worker stopped during this run. It wasn't run again, because its "
                 "steps may already have changed data.",
                 finished_at=utcnow(),
             )
-            # Maintenance across every workspace; it only touches abandoned run rows.
             .execution_options(**{SKIP_TENANT_FILTER: True})
         )
         await db.commit()
-        return result.rowcount or 0
+    for row in rows:
+        if row.api_key_id:
+            async with tenant_session(row.tenant_id) as db:
+                run = await db.get(WorkflowRun, row.id)
+                if run is not None:
+                    await notify_finished(db, run)
+                    await db.commit()
+    return len(rows)
 
 
 async def delete_old_runs() -> int:
@@ -317,6 +348,7 @@ async def _finish(tenant_id: str, run_id: str, status: str, *, output: object = 
         if run is None:
             return
         run.status, run.output, run.error, run.finished_at = status, _kept(output), error, utcnow()
+        await notify_finished(db, run)
         await db.commit()
 
 
@@ -360,7 +392,10 @@ async def _tool_step(step: dict, scope: dict, ctx: dict) -> dict:
     args = templates.render_value(step.get("arguments") or {}, scope, missing)
     offered = tools_for(ctx["actor"], (name,), ctx["blocked"], ctx["extra"])
     if not offered:
-        return {"status": StepStatus.FAILED, "error": f"{name} isn't available to the member running this workflow"}
+        return {
+            "status": StepStatus.FAILED,
+            "error": f"{name} isn't available to the member or API key running this workflow",
+        }
     tool = offered[0]
     try:
         jsonschema.validate(args, tool.input_schema)
@@ -399,14 +434,18 @@ async def _execute(run_id: str, tenant_id: str) -> None:
         run = await db.get(WorkflowRun, run_id)
         if run is None or run.status != RunStatus.RUNNING:
             return
-        definition, scope_input, user_id = run.definition, dict(run.input or {}), run.started_by_user_id
-        actor = await actor_for(db, tenant_id, user_id)
+        definition, scope_input = run.definition, dict(run.input or {})
+        if run.api_key_id is not None:
+            key = await db.get(ApiKey, run.api_key_id)
+            actor = api_keys.actor_for_key(key) if api_keys.usable(key) else None
+            missing = "The API key that started this run was revoked, expired or deleted"
+        else:
+            actor = await actor_for(db, tenant_id, run.started_by_user_id)
+            missing = "The member who started this run is no longer in the workspace"
         blocked = await blocked_by_rules(db, actor) if actor else frozenset()
         extra = await provided_tools(db)
     if actor is None:
-        await _finish(
-            tenant_id, run_id, RunStatus.FAILED, error="The member who started this run is no longer in the workspace"
-        )
+        await _finish(tenant_id, run_id, RunStatus.FAILED, error=missing)
         return
     ctx = {"tenant_id": tenant_id, "run_id": run_id, "actor": actor, "blocked": blocked, "extra": extra}
     scope: dict = {"input": scope_input, "steps": {}}
@@ -415,7 +454,7 @@ async def _execute(run_id: str, tenant_id: str) -> None:
     deadline = time.monotonic() + definition.get("max_run_seconds", 600)
     for step in definition.get("steps") or []:
         if await _save(tenant_id, run_id, steps=list(results), billed_tokens=tokens):
-            await _finish(tenant_id, run_id, RunStatus.CANCELLED, error="Cancelled by a team member")
+            await _finish(tenant_id, run_id, RunStatus.CANCELLED, error="Cancelled on request")
             return
         seconds_left = deadline - time.monotonic()
         if seconds_left <= 0:

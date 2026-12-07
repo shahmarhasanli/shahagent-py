@@ -105,6 +105,16 @@ class Settings(BaseSettings):
     workflow_run_lease_seconds: int = 1800
     workflow_run_days: int = 90  # runs older than this are deleted
 
+    # Workspace API keys (/api/v1): requests per key per minute (a key can set its own), and how many
+    # of a key's runs may wait in the queue at once.
+    api_key_rate_limit_per_minute: int = 60
+    api_key_max_waiting_runs: int = 50
+    # Webhooks of API keys are sent by a background worker inside the API process.
+    webhook_worker_enabled: bool = True
+    webhook_worker_poll_seconds: float = 5.0
+    webhook_timeout_seconds: float = 10.0
+    webhook_delivery_days: int = 30  # deliveries older than this are deleted
+
     # Knowledge ingestion runs in a background worker inside the API process.
     knowledge_worker_enabled: bool = True
     knowledge_worker_poll_seconds: float = 2.0

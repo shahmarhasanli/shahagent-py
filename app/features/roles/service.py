@@ -48,6 +48,8 @@ PERMISSIONS: dict[str, Permission] = {
         Permission("subagents.manage"),  # create, edit, publish, preview and delete subagents
         Permission("workflows.read"),  # see workflows and their runs
         Permission("workflows.manage"),  # create, edit, run, cancel and delete workflows
+        # create, scope and revoke workspace API keys (owners and admins: a key acts on its own)
+        Permission("api_keys.manage", assignable=False),
         Permission("refunds.approve"),  # approve or decline refunds above the AI's limit
         Permission("widgets.manage"),  # create and edit website chat widgets
         Permission("members.manage", assignable=False),  # add team members
