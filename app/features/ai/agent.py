@@ -402,30 +402,24 @@ async def run_subagent(
     `tool_names`, and no approval pauses. Another subagent is never offered to it. Its run is saved
     with purpose subagent and `parent_run_id`, and counts towards the workspace's monthly limits.
     No DB session is open while it runs."""
-    s = get_settings()
-    async with tenant_session(parent.tenant_id) as db:
-        ai = await get_ai_settings(db, parent.tenant_id)
-        usage = await monthly_usage(db, ai)
-        if usage.exceeded:
-            limit = usage.describe_limit()
-            return SubagentResult(status="budget_exceeded", error=f"The workspace's {limit} is reached")
-        extra = [t for t in await provided_tools(db) if t.source != SUBAGENT]
-    names = tuple(n for n in tool_names if n in TOOLS or any(t.name == n for t in extra))
-    prepared = Prepared(
-        model=model or workspace_model(ai),
-        effort=effort or ai.effort or s.ai_effort,
-        system=[system],
-        messages=[{"role": "user", "content": prompt}],
+    prepared = await _load_task(
+        parent.tenant_id,
+        system=system,
+        prompt=prompt,
+        model=model,
+        effort=effort,
         contact_id=parent.contact_id,
-        extra=extra,
+        subagents=False,
     )
+    if isinstance(prepared, str):
+        return SubagentResult(status="budget_exceeded", error=prepared)
     parent_log_id = observability.run_id.get()
     try:
         run, text, ctx = await _run_model(
             parent.tenant_id,
             parent.conversation_id,
             prepared,
-            tool_names=names,
+            tool_names=tuple(tool_names),
             search_source=parent.search_source,
             actor=parent.actor,
             blocked=parent.blocked,
@@ -453,6 +447,167 @@ async def run_subagent(
         outputs=ctx.outputs,
         tool_log=ctx.log,
     )
+
+
+async def _load_task(
+    tenant_id: str,
+    *,
+    system: str,
+    prompt: str,
+    model: str | None,
+    effort: str | None,
+    contact_id: str | None,
+    subagents: bool,
+) -> Prepared | str:
+    """What a narrowed run (a subagent, a workflow step) needs, read in one short session. Returns
+    the reason instead when a monthly AI limit is reached. `subagents`: offer subagents among the
+    workspace's tools (never to a subagent itself: no nesting)."""
+    s = get_settings()
+    async with tenant_session(tenant_id) as db:
+        ai = await get_ai_settings(db, tenant_id)
+        usage = await monthly_usage(db, ai)
+        if usage.exceeded:
+            return f"The workspace's {usage.describe_limit()} is reached"
+        extra = [t for t in await provided_tools(db) if subagents or t.source != SUBAGENT]
+    return Prepared(
+        model=model or workspace_model(ai),
+        effort=effort or ai.effort or s.ai_effort,
+        system=[system],
+        messages=[{"role": "user", "content": prompt}],
+        contact_id=contact_id,
+        extra=extra,
+    )
+
+
+# ---------- tasks (workflow steps) ----------
+
+
+@dataclass
+class TaskResult:
+    """What a task run gives back to the module that started it."""
+
+    status: str  # completed | refused | error | timeout | budget_exceeded
+    text: str = ""
+    output: dict | None = None  # with an output schema: the JSON result
+    error: str | None = None
+    run_id: str | None = None
+    model: str | None = None
+    billed_tokens: int = 0
+    duration_ms: int = 0
+    tool_log: list[dict] = field(default_factory=list)  # its tool calls, as saved on its run
+
+
+async def run_task(
+    tenant_id: str,
+    *,
+    actor: Actor | None,
+    system: str,
+    prompt: str,
+    tool_names: tuple[str, ...] = (),
+    blocked: frozenset[str] = frozenset(),
+    model: str | None = None,
+    effort: str | None = None,
+    max_calls: int | None = None,
+    max_tokens: int | None = None,
+    timeout_s: float | None = None,
+    output_schema: dict | None = None,
+    workflow_run_id: str | None = None,
+) -> TaskResult:
+    """Run the agent for a job with no conversation (a workflow's AI step), acting as `actor` with
+    only `tool_names` (subagents included) and the workspace's tool rules for them (`blocked`).
+
+    With `output_schema` the result is JSON: one structured call when there are no tools, otherwise
+    the agent loop and then one structured call that turns its answer into the schema; both calls
+    count on the same run. The run is saved with purpose workflow and `workflow_run_id`, and counts
+    towards the monthly limits. No DB session is open while it runs."""
+    prepared = await _load_task(
+        tenant_id, system=system, prompt=prompt, model=model, effort=effort, contact_id=None, subagents=True
+    )
+    if isinstance(prepared, str):
+        return TaskResult(status="budget_exceeded", error=prepared)
+    caller_log_id = observability.run_id.get()
+    tool_log: list[dict] = []
+    output = None
+    try:
+        if tool_names or output_schema is None:
+            run, text, ctx = await _run_model(
+                tenant_id,
+                None,
+                prepared,
+                tool_names=tuple(tool_names),
+                actor=actor,
+                blocked=blocked,
+                max_calls=max_calls,
+                max_tokens=max_tokens,
+                timeout_s=timeout_s,
+            )
+            tool_log = ctx.log
+        else:
+            run, text = _new_run(tenant_id, None, prepared.model, "completed"), ""
+            observability.run_id.set(run.id)
+        if output_schema is not None and run.status == "completed":
+            output = await _structured_answer(run, prepared, text, output_schema, max_tokens, timeout_s)
+    finally:
+        observability.run_id.set(caller_log_id)
+    run.purpose = RunPurpose.WORKFLOW
+    run.workflow_run_id = workflow_run_id
+    run.acting_user_id = actor.user_id if actor else None
+    async with tenant_session(tenant_id) as db:
+        db.add(run)
+        await db.commit()
+    return TaskResult(
+        status=run.status,
+        text=text,
+        output=output,
+        error=run.error,
+        run_id=run.id,
+        model=run.model,
+        billed_tokens=run.billed_tokens or 0,
+        duration_ms=run.duration_ms or 0,
+        tool_log=tool_log,
+    )
+
+
+async def _structured_answer(
+    run: AiRun, p: Prepared, text: str, schema: dict, max_tokens: int | None, timeout_s: float | None
+) -> dict | None:
+    """One structured call on the run: the task itself (no answer yet) or its answer as JSON. Sets
+    the run's status on failure and returns None."""
+    s = get_settings()
+    ref = llm.ModelRef.parse(p.model)
+    # LangChain needs a title (the output's name) on a JSON schema; callers needn't know that.
+    schema = {"title": "result", "description": "The result of the task.", **schema}
+    messages = [llm.profile(ref.provider).system_message(p.system), *to_messages(p.messages)]
+    if text:
+        messages += [
+            AIMessage(text),
+            HumanMessage("Give that answer as JSON in the required format, using only what is above."),
+        ]
+    started = time.perf_counter()
+    try:
+        data, usage = await asyncio.wait_for(
+            llm.structured(ref, messages, schema, max_tokens=max_tokens or s.ai_max_tokens, effort=p.effort),
+            timeout_s,
+        )
+    except TimeoutError:
+        run.status, run.error = TIMEOUT_STATUS, f"Stopped after {timeout_s:g} seconds"
+        return None
+    except Exception as e:  # provider errors, no structured output for this provider, bad JSON
+        if not isinstance(e, ValueError):
+            log.warning("Structured answer failed: %s", type(e).__name__)
+        run.status, run.error = "error", str(e) if isinstance(e, ValueError) else llm.describe(e)
+        return None
+    finally:
+        ms = round((time.perf_counter() - started) * 1000)
+        run.duration_ms = (run.duration_ms or 0) + ms
+        run.model_calls = (run.model_calls or 0) + 1
+    add_usage(run, usage)
+    run.steps = [
+        *(run.steps or []),
+        {"kind": "model", "ms": ms, "finish": "structured", "input": usage.input, "output": usage.output},
+    ]
+    run.status, run.error = "completed", None
+    return data
 
 
 def to_messages(turns: list[dict]) -> list[BaseMessage]:

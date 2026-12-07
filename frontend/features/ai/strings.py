@@ -42,6 +42,8 @@ STRINGS = {
         "run_purpose_knowledge_ocr": "Reading scanned pages",
         "run_purpose_knowledge_context": "Contextual retrieval",
         "run_purpose_knowledge_eval": "Quality checks",
+        "run_purpose_subagent": "Subagents",
+        "run_purpose_workflow": "Workflows",
     },
     "az": {
         "tools_moved": "AI alətləri və onlardan kimin istifadə edə biləcəyi indi Alətlər səhifəsindədir.",
@@ -86,5 +88,7 @@ STRINGS = {
         "run_purpose_knowledge_ocr": "Skan edilmiş səhifələrin oxunması",
         "run_purpose_knowledge_context": "Kontekstli axtarış",
         "run_purpose_knowledge_eval": "Keyfiyyət yoxlamaları",
+        "run_purpose_subagent": "Subagentlər",
+        "run_purpose_workflow": "İş axınları",
     },
 }

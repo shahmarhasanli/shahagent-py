@@ -51,6 +51,7 @@ class RunPurpose:
     KNOWLEDGE_EVAL = "knowledge_eval"  # answering and grading evaluation questions
     DRAFT = "draft"  # a reply drafted for a staff member, acting as them
     SUBAGENT = "subagent"  # a workspace subagent called as a tool by another run (parent_run_id)
+    WORKFLOW = "workflow"  # an AI step of a workflow run (workflow_run_id)
 
 
 class ProviderPurpose:
@@ -97,6 +98,8 @@ class AiRun(TenantOwned, Base):
     # The run whose tool call started this one (subagent runs). Not a foreign key: runs are
     # trimmed by age, and a child may outlive the row of its parent.
     parent_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # The workflow run whose AI step this is (app/features/workflows). Not a foreign key, as above.
+    workflow_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 

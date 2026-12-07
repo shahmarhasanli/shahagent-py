@@ -31,7 +31,7 @@ uv run --group frontend streamlit run frontend/app.py
 
 It opens on http://localhost:8501 and covers sign-in/registration, the inbox (replies, internal
 notes, AI mute, status, AI run log, "test as customer"), contacts, the knowledge base, AI settings
-and usage, tools (built-in tools, MCP servers and REST API tools), subagents, web widgets and the team. It only talks to the API (`SHAHAGENT_API_URL`, default
+and usage, tools (built-in tools, MCP servers and REST API tools), subagents, workflows, web widgets and the team. It only talks to the API (`SHAHAGENT_API_URL`, default
 `http://127.0.0.1:8000`), so workspace isolation is still enforced server-side. The inbox refreshes
 by polling every few seconds instead of using the SSE stream. UI strings live in each feature's
 `strings.py` (EN and AZ; a test fails if one is missing).
@@ -288,6 +288,7 @@ members. What agents get is set per workspace: `GET`/`PUT /api/roles/base/agent`
 | `tools.read` / `tools.manage` | see / add, publish and delete the workspace's MCP servers and API tools | |
 | `widgets.manage` | create and edit website chat widgets | |
 | `subagents.read` / `subagents.manage` | see subagents / create, publish, preview and delete them | |
+| `workflows.read` / `workflows.manage` | see workflows and their runs / build, run, cancel and delete them | |
 | `refunds.approve` | approve or decline refunds the AI may not file on its own | |
 | `members.manage`, `roles.manage` | add team members; manage roles and agent defaults (owners and admins only) | |
 
@@ -359,6 +360,7 @@ app/
     mcp_connectors/       remote MCP servers, popular-server catalog, MCP OAuth
     api_tools/            REST API connections and HTTP tools, OpenAPI import
     subagents/            helper agents the AI calls as one tool
+    workflows/            reusable jobs (input, AI and tool steps, output), run queue + worker
 frontend/                 Streamlit staff app
   app.py                  shell: sidebar and navigation built from the feature list
   core/                   HTTP client, i18n, UI helpers
@@ -641,6 +643,53 @@ Subagents (Setup, Tools and Preview tabs). Reading needs `subagents.read`, chang
   not, and returns the answer, findings, tool calls, tokens and time. Its tools really run.
 - A subagent is restricted to roles and members like any tool (`PUT /api/ai/tools/{name}/access`).
 
+### Workflows
+
+A workflow (`app/features/workflows`) is a named, reusable job a workspace builds without code: the
+input it takes, steps run in order, and the output it returns. Staff page: Workflows (Setup, Steps
+and Run tabs). Reading needs `workflows.read`; building, running and cancelling `workflows.manage`.
+Neither is an agent default.
+
+- `POST /api/workflows` creates one (`GET`, `PATCH`, `DELETE /{id}` as usual). Its `slug` is unique
+  in the workspace (outside systems will start workflows by it). `input_fields` are typed
+  (`string`, `number`, `integer`, `boolean`, `object`) and checked when a run starts (422).
+- **Steps** (at most 20), each with a `key`, a `name`, an optional **"run only if"** condition
+  (`equals`, `not_equals`, `contains`, `is_empty`, `is_not_empty`) and `on_error` (`stop`, the
+  default, or `continue`):
+  - **AI step:** instructions, a prompt, the tools and subagents it may use (at most 30), provider,
+    model, effort and `max_tool_calls` (default: the workspace's). With `output_fields` it returns JSON
+    with those fields (one extra structured call after the tool loop), otherwise text.
+  - **Tool step:** calls one tool directly with no model: built-in, MCP, API tool or subagent. Its
+    arguments are checked against the tool's input schema before it runs.
+- **Templates** connect them: `{{input.order_id}}`, `{{steps.lookup.output}}`,
+  `{{steps.classify.output.category}}`. Lookups only, no code. A tool argument that is a single
+  reference keeps its type; values inserted in a prompt are wrapped in `<data>` and the system prompt
+  treats them as data, not instructions. On save, a reference to an unknown field or a later step,
+  an unknown tool, a duplicate key or an unavailable model is refused (422). A tool the saver can't
+  use themselves, or a data-changing tool in a "continue" step, is saved with a `warnings` entry.
+  `output` is a template too; empty returns the last completed step's output.
+- `GET /api/workflows/step-catalog` lists the tools the caller may use in a step, with their input
+  schemas.
+- **Running:** `POST /api/workflows/{id}/runs {"input": {...}}` answers **202** with a queued run.
+  A worker in the API process (`app/features/workflows/worker.py`) claims runs from a Postgres queue
+  (`FOR UPDATE SKIP LOCKED`, so several processes can share them; one run at a time per process).
+  Statuses: `queued → running → completed`, or `failed` / `cancelled`. `GET /api/workflows/runs/{id}`
+  shows each step's status (`completed`, `failed`, `skipped`), output (cut to 20 000 characters),
+  error, tool calls, tokens and time; `GET /api/workflows/{id}/runs` is the history. A run keeps a
+  snapshot of the definition it ran.
+- **A manual run acts as the member who started it:** their permissions, custom roles and the
+  workspace's tool rules are rebuilt when it executes, so steps get only the staff tools that member
+  may use, and every pre-tool hook applies. A member who left the workspace can't have runs executed.
+- Each AI step is an ordinary AI run (purpose `workflow`, `workflow_run_id` set), so it counts against
+  the monthly limits and shows on the AI usage page; a reached limit fails the step.
+- `POST /api/workflows/runs/{id}/cancel` cancels a queued run at once and stops a running one before
+  its next step. `max_run_seconds` (default 600) is checked between steps.
+- Runs are never retried: tools can change data, so a run left `running` by a crashed worker is
+  marked failed ("interrupted") after `WORKFLOW_RUN_LEASE_SECONDS` (1800). Runs are deleted after
+  `WORKFLOW_RUN_DAYS` (90). `WORKFLOW_WORKER_ENABLED=false` turns the worker off in that process
+  (tests do this and run queued runs with `worker.drain()`); it polls every
+  `WORKFLOW_WORKER_POLL_SECONDS` (2) and wakes at once when a run is queued in the same process.
+
 ### Tool errors, identity checks and refunds
 
 - Tool failures go back to Claude as JSON: `error_category` (`transient`, `validation`,
@@ -662,8 +711,8 @@ Subagents (Setup, Tools and Preview tabs). Reading needs `subagents.read`, chang
 
 ## AI usage, cost and limits
 
-Every AI call is stored as an `AiRun`: reply, draft, subagent call, scanned-page reading, contextual retrieval or
-quality check.
+Every AI call is stored as an `AiRun`: reply, draft, subagent call, workflow step, scanned-page reading,
+contextual retrieval or quality check.
 
 - **Tokens.** Raw counts (input, output, cache reads, cache writes) plus `billed_tokens`: output plus
   input weighted the way the provider bills cache reads and writes (Claude: reads 0.1×, writes 1.25×,

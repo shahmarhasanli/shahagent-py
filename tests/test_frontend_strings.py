@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from app.features.ai.models import RunPurpose
 from app.features.mcp_connectors.catalog import PROVIDERS as MCP_CATALOG
 from app.features.roles.service import PERMISSIONS
 
@@ -23,6 +24,8 @@ DYNAMIC = {
     "audience_": ["staff", "customer"],
     "source_": ["ai", "staff_search"],
     "provider_purpose_": ["embedding", "rerank"],
+    # Every AI run purpose needs a label on the AI usage page.
+    "run_purpose_": [v for k, v in vars(RunPurpose).items() if k.isupper()],
     "eval_mode_": ["retrieval", "answer"],
     # Every permission in the backend catalog needs a label on the Roles page.
     "permission_": [code.replace(".", "_") for code in PERMISSIONS],
@@ -35,6 +38,10 @@ DYNAMIC = {
     "sub_mode_": ["forward", "structured"],
     "sub_use_case_": ["customer", "staff"],
     "sub_source_": ["builtin", "mcp", "api"],
+    "wf_source_": ["builtin", "mcp", "api", "subagent"],
+    "wf_status_": ["queued", "running", "completed", "failed", "cancelled", "skipped"],
+    "wf_on_error_": ["stop", "continue"],
+    "wf_op_": ["equals", "not_equals", "contains", "is_empty", "is_not_empty"],
     # Every field of the MCP catalog (backend) needs a label on its card.
     "mcp_catalog_field_": sorted({f.name for p in MCP_CATALOG for f in p.fields}),
 }

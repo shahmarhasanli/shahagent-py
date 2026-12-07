@@ -36,6 +36,7 @@ class AiRunOut(BaseModel):
     purpose: str = "reply"  # reply | draft | subagent | knowledge_*
     acting_user_id: str | None = None  # the team member a draft was written for
     parent_run_id: str | None = None  # subagent runs: the run that called the subagent
+    workflow_run_id: str | None = None  # workflow AI steps: the workflow run
     created_at: datetime
 
 
