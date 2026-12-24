@@ -1,10 +1,10 @@
 # shahagent-py
 
 Python port of the ShahAgent core: FastAPI, async SQLAlchemy, an AI agent on the Anthropic
-Messages API, and a Streamlit staff app. Read `README.md` for the API tour, tenant isolation and
-how the agent works.
-
-@README.md
+Messages API, and a Streamlit staff app. `README.md` is for new users; the details are
+in `docs/`. Read the one for your task: `architecture.md` (layout), `ai.md` (agent, models, limits), `knowledge.md`, `tools.md`
+(tools, subagents, workflows), `public-api.md`, `permissions.md` (roles, isolation), `observability.md`, `setup.md` (database,
+migrations, API tour). Update it when behaviour changes.
 
 ## Commands (uv)
 

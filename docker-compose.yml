@@ -3,7 +3,7 @@
 # Optional local observability (Jaeger, Prometheus, Grafana) for the API running on the host:
 #   docker compose --profile observability up -d
 # Jaeger UI http://localhost:16686, Prometheus http://localhost:9090, Grafana http://localhost:3300.
-# See "Local observability stack" in README.md for the .env settings the API needs.
+# See "Local observability stack" in docs/observability.md for the .env settings the API needs.
 services:
   db:
     image: pgvector/pgvector:pg17

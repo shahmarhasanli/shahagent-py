@@ -56,7 +56,7 @@ Create `frontend/features/<module>/` with `__init__.py` (`PAGE = PageSpec(...)`)
 
 ## 5. Docs and checks
 
-- Add the module to the layout section of `README.md` and remove it from "Next modules to port".
+- Add the module to the layout section of `docs/architecture.md` and remove it from "Next modules to port".
 - If the AI should use the module (e.g. look up tasks), follow the add-ai-tool skill.
 
 ```powershell
