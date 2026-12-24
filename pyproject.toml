@@ -2,6 +2,7 @@
 name = "shahagent-py"
 version = "0.1.0"
 description = "ShahAgent core AI agent backend, ported to Python / FastAPI"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",

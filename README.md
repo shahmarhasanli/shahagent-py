@@ -117,3 +117,7 @@ uv run ruff check .
 ```
 
 Built with FastAPI, PostgreSQL with pgvector, LangGraph, the Claude API and Streamlit. The staff app is in English and Azerbaijani.
+
+## Licence
+
+[MIT](LICENSE)
